@@ -646,7 +646,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.0 — Local AI</title>
+<title>pcore-infer v3.1 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -701,7 +701,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
-    <strong>&#9889; pcore-infer v3.0</strong>
+    <strong>&#9889; pcore-infer v3.1</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
   </div>
@@ -1140,7 +1140,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.0 ready!\n";
+    std::cout << "  pcore-infer v3.1 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     std::cout << "===========================================================\n";

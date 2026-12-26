@@ -35,7 +35,7 @@ int main(int argc, char** argv) {
     auto hw = pcore::HardwareAuto::detect(force_cpu);
     bool pinned = CpuTopology::pin_process_to_p_cores();
 
-    std::cout << "=== pcore-infer v3.0 ===\n";
+    std::cout << "=== pcore-infer v3.1 ===\n";
     std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
               << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB\n";
     std::cout << "Strategy : " << hw.summary << "\n";

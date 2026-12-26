@@ -31,10 +31,192 @@ struct ModelPreset {
     std::string draft_file;
     std::string draft_url;
     uint64_t draft_bytes = 0;
+    bool is_latest = false;
 };
 
 inline const std::vector<ModelPreset>& get_presets() {
     static const std::vector<ModelPreset> presets = {
+        // --- Newest 2025-2026 models (requires llama.cpp v1.2.0+) ---
+        {
+            "gemma4-e2b", "Gemma 4 E2B IT", "Gemma 4", "Fast", 6, "Q4_K_M",
+            "N-gram Draft",
+            "models/gemma-4-E2B-it-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
+            3106738272ULL, "", "", 0ULL, true
+        },
+        {
+            "gemma4-e4b", "Gemma 4 E4B IT", "Gemma 4", "Fast", 8, "Q4_K_M",
+            "N-gram Draft",
+            "models/gemma-4-E4B-it-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+            4977171584ULL, "", "", 0ULL, true
+        },
+        {
+            "gemma4-26b-a4b", "Gemma 4 26B-A4B IT (MoE, 4B active)", "Gemma 4", "MoE", 24, "UD-Q4_K_M",
+            "N-gram Draft",
+            "models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+            16947541728ULL, "", "", 0ULL, true
+        },
+        {
+            "gemma4-31b", "Gemma 4 31B IT", "Gemma 4", "Large", 32, "Q4_K_M",
+            "N-gram Draft",
+            "models/gemma-4-31B-it-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/main/gemma-4-31B-it-Q4_K_M.gguf",
+            18323733440ULL, "", "", 0ULL, true
+        },
+        {
+            "lfm2.5-1.2b", "Liquid LFM2.5 1.2B Instruct", "LFM2.5", "Fast", 4, "Q4_K_M",
+            "N-gram Draft",
+            "models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/LFM2.5-1.2B-Instruct-GGUF/resolve/main/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+            730895584ULL, "", "", 0ULL, true
+        },
+        {
+            "qwen3.5-2b", "Qwen3.5 2B", "Qwen3.5", "Fast", 4, "Q4_K_M",
+            "N-gram Draft",
+            "models/Qwen3.5-2B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+            1280835840ULL, "", "", 0ULL, true
+        },
+        {
+            "smollm3-3b", "SmolLM3 3B", "SmolLM3", "Fast", 6, "Q4_K_M",
+            "N-gram Draft",
+            "models/SmolLM3-3B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/SmolLM3-3B-GGUF/resolve/main/SmolLM3-3B-Q4_K_M.gguf",
+            1915306528ULL, "", "", 0ULL, false
+        },
+        {
+            "qwen3.5-4b", "Qwen3.5 4B", "Qwen3.5", "Fast", 8, "Q4_K_M",
+            "+ Qwen3.5 0.8B Draft",
+            "models/Qwen3.5-4B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+            2740937888ULL,
+            "models/Qwen3.5-0.8B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+            532517120ULL, true
+        },
+        {
+            "gemma3n-e4b", "Gemma 3n E4B IT", "Gemma 3n", "Fast", 8, "Q4_K_M",
+            "N-gram Draft",
+            "models/gemma-3n-E4B-it-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/gemma-3n-E4B-it-GGUF/resolve/main/gemma-3n-E4B-it-Q4_K_M.gguf",
+            4539054208ULL, "", "", 0ULL, false
+        },
+        {
+            "qwen3.5-9b", "Qwen3.5 9B", "Qwen3.5", "Balanced", 12, "Q4_K_M",
+            "+ Qwen3.5 0.8B Draft",
+            "models/Qwen3.5-9B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+            5680522464ULL,
+            "models/Qwen3.5-0.8B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+            532517120ULL, true
+        },
+        {
+            "deepseek-r1-0528-8b", "DeepSeek-R1-0528 Qwen3 8B", "DeepSeek-R1", "Reasoning", 12, "Q4_K_M",
+            "+ Qwen3 0.6B Draft",
+            "models/DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/DeepSeek-R1-0528-Qwen3-8B-GGUF/resolve/main/DeepSeek-R1-0528-Qwen3-8B-Q4_K_M.gguf",
+            5027785216ULL,
+            "models/Qwen3-0.6B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+            396705472ULL, false
+        },
+        {
+            "gpt-oss-20b", "OpenAI gpt-oss 20B (MoE)", "OpenAI", "MoE", 16, "Q4_K_M",
+            "N-gram Draft",
+            "models/gpt-oss-20b-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/gpt-oss-20b-GGUF/resolve/main/gpt-oss-20b-Q4_K_M.gguf",
+            11624759488ULL, "", "", 0ULL, true
+        },
+        {
+            "mistral-small-3.2-24b", "Mistral Small 3.2 24B Instruct", "Mistral", "Large", 24, "Q4_K_M",
+            "N-gram Draft",
+            "models/Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF/resolve/main/Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf",
+            14333922848ULL, "", "", 0ULL, false
+        },
+        {
+            "devstral-small-24b", "Devstral Small 24B (2507)", "Mistral", "Coding", 24, "Q4_K_M",
+            "N-gram Draft",
+            "models/Devstral-Small-2507-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Devstral-Small-2507-GGUF/resolve/main/Devstral-Small-2507-Q4_K_M.gguf",
+            14333918432ULL, "", "", 0ULL, false
+        },
+        {
+            "magistral-small-24b", "Magistral Small 24B", "Mistral", "Reasoning", 24, "Q4_K_M",
+            "N-gram Draft",
+            "models/Magistral-Small-2506-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Magistral-Small-2506-GGUF/resolve/main/Magistral-Small-2506-Q4_K_M.gguf",
+            14333910560ULL, "", "", 0ULL, false
+        },
+        {
+            "inkling-2-mini", "Inkling 2 Mini (MoE, 3.4B active)", "Thinking Machines", "MoE", 24, "UD-Q4_K_M",
+            "N-gram Draft",
+            "models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q4_K_M.gguf",
+            16610544608ULL, "", "", 0ULL, true
+        },
+        {
+            "qwen3.5-27b", "Qwen3.5 27B", "Qwen3.5", "Large", 32, "Q4_K_M",
+            "+ Qwen3.5 0.8B Draft",
+            "models/Qwen3.5-27B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/resolve/main/Qwen3.5-27B-Q4_K_M.gguf",
+            16740812704ULL,
+            "models/Qwen3.5-0.8B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+            532517120ULL, true
+        },
+        {
+            "qwen3.6-27b", "Qwen3.6 27B", "Qwen3.6", "Coding", 32, "Q4_K_M",
+            "N-gram Draft",
+            "models/Qwen3.6-27B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.6-27B-GGUF/resolve/main/Qwen3.6-27B-Q4_K_M.gguf",
+            16817244384ULL, "", "", 0ULL, true
+        },
+        {
+            "qwen3.8-27b", "Qwen3.8 27B", "Qwen3.8", "Reasoning", 32, "UD-Q4_K_M",
+            "N-gram Draft",
+            "models/Qwen3.8-27B-UD-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q4_K_M.gguf",
+            16564259744ULL, "", "", 0ULL, true
+        },
+        {
+            "glm-4.7-flash", "GLM-4.7 Flash (MoE 30B-A3B)", "GLM", "MoE", 32, "Q4_K_M",
+            "N-gram Draft",
+            "models/GLM-4.7-Flash-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF/resolve/main/GLM-4.7-Flash-Q4_K_M.gguf",
+            18312339808ULL, "", "", 0ULL, true
+        },
+        {
+            "qwen3-coder-30b-a3b", "Qwen3-Coder 30B-A3B (MoE)", "Qwen3 Coder", "Coding", 32, "Q4_K_M",
+            "+ Qwen3 0.6B Draft",
+            "models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+            18556689568ULL,
+            "models/Qwen3-0.6B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
+            396705472ULL, true
+        },
+        {
+            "qwen3.5-35b-a3b", "Qwen3.5 35B-A3B (MoE, 3B active)", "Qwen3.5 MoE", "MoE", 32, "Q4_K_M",
+            "+ Qwen3.5 0.8B Draft",
+            "models/Qwen3.5-35B-A3B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/main/Qwen3.5-35B-A3B-Q4_K_M.gguf",
+            22016023168ULL,
+            "models/Qwen3.5-0.8B-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+            532517120ULL, true
+        },
+        {
+            "qwen3-coder-next", "Qwen3-Coder-Next (MoE 80B-A3B)", "Qwen3 Coder", "Coding", 64, "Q4_K_M",
+            "N-gram Draft",
+            "models/Qwen3-Coder-Next-Q4_K_M.gguf",
+            "https://huggingface.co/unsloth/Qwen3-Coder-Next-GGUF/resolve/main/Qwen3-Coder-Next-Q4_K_M.gguf",
+            48528320544ULL, "", "", 0ULL, true
+        },
+        // --- Classic verified models ---
         {
             "qwen2.5-1.5b", "Qwen2.5 1.5B Instruct", "Qwen2.5", "Fast", 4, "Q4_K_M",
             "N-gram Draft",
@@ -496,6 +678,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   .p-tags{display:flex;gap:6px;flex-wrap:wrap;font-size:11px;color:#8b949e;align-items:center}
   .tag{background:#21262d;border:1px solid #30363d;padding:1px 7px;border-radius:6px;color:#c9d1d9}
   .tag-cat{background:#1f2d3d;border-color:#2c4d75;color:#79c0ff}
+  .tag-new{background:#2d1f47;border-color:#8957e5;color:#d2a8ff;font-weight:600}
   .tag-ok{background:#122d1b;border-color:#238636;color:#3fb950}
   .p-size{margin-top:6px;font-size:12px;color:#8b949e}
   .p-btn{padding:8px 13px;border-radius:8px;border:none;background:#238636;color:#fff;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
@@ -561,7 +744,7 @@ let allPresets = [];
 let activeCategory = 'All';
 let isBusy = false;
 let pollTimer = null;
-const categories = ['All','Fast','Balanced','Large','Coding','Reasoning','MoE','Downloaded'];
+const categories = ['All','Latest','Fast','Balanced','Large','Coding','Reasoning','MoE','Downloaded'];
 const chat = document.getElementById('chat');
 const inp = document.getElementById('inp');
 const setup = document.getElementById('setup');
@@ -591,8 +774,9 @@ function renderPresets(){
   const q = (document.getElementById('search').value || '').trim().toLowerCase();
   const list = allPresets.filter(p => {
     if(activeCategory === 'Downloaded' && !p.downloaded) return false;
-    if(activeCategory !== 'All' && activeCategory !== 'Downloaded' && p.category !== activeCategory) return false;
-    if(q && !(p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q) || p.draft_label.toLowerCase().includes(q))) return false;
+    if(activeCategory === 'Latest' && !p.is_latest) return false;
+    if(activeCategory !== 'All' && activeCategory !== 'Downloaded' && activeCategory !== 'Latest' && p.category !== activeCategory) return false;
+    if(q && !(p.name.toLowerCase().includes(q) || (p.family||'').toLowerCase().includes(q) || p.category.toLowerCase().includes(q) || p.draft_label.toLowerCase().includes(q))) return false;
     return true;
   });
   const pBox = document.getElementById('presets');
@@ -604,12 +788,14 @@ function renderPresets(){
     const hasPartial = !p.downloaded && p.partial_mb > 0.5;
     const btnCls = hasPartial ? 'p-btn resume' : 'p-btn';
     const btnLabel = p.downloaded ? 'Load' : (hasPartial ? `Resume (${p.partial_mb.toFixed(0)} MB)` : `Download (${p.total_mb.toFixed(0)} MB)`);
+    const newTag = p.is_latest ? '<span class="tag tag-new">NEW</span>' : '';
     const dlTag = p.downloaded ? '<span class="tag tag-ok">Downloaded</span>' : '';
     const extraInfo = hasPartial ? ` &middot; On disk: ${p.partial_mb.toFixed(1)} MB / ${p.total_mb.toFixed(1)} MB` : '';
     return `<div class="preset ${p.downloaded?'downloaded':''}">
       <div class="p-info">
         <div class="p-title" title="${esc(p.name)}">${esc(p.name)}</div>
         <div class="p-tags">
+          ${newTag}
           <span class="tag tag-cat">${esc(p.category)}</span>
           <span class="tag">${p.ram_gb} GB RAM</span>
           <span class="tag">${esc(p.quant)}</span>
@@ -817,6 +1003,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                << ",\"draft_mb\":" << fmt_num(bytes_to_mb(p.draft_bytes), 1)
                << ",\"total_mb\":" << fmt_num(bytes_to_mb(p.main_bytes + p.draft_bytes), 1)
                << ",\"downloaded\":" << (all_ok ? "true" : "false")
+               << ",\"is_latest\":" << (p.is_latest ? "true" : "false")
                << ",\"partial_mb\":" << fmt_num(bytes_to_mb(on_disk), 1)
                << "}";
         }

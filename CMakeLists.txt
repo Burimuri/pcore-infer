@@ -16,7 +16,10 @@ option(PCORE_ENABLE_CUDA   "Enable NVIDIA CUDA backend" OFF)
 
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 option(GGML_NATIVE "Optimise llama.cpp for the build machine" ON)
 set(GGML_VULKAN ${PCORE_ENABLE_VULKAN} CACHE BOOL "" FORCE)
@@ -27,7 +30,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
 else()
     FetchContent_Declare(llama_cpp
         GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-        GIT_TAG b6500
+        GIT_TAG v1.2.0
         GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(llama_cpp)
 endif()

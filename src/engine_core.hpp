@@ -63,8 +63,7 @@ public:
 
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = hw.recommended_ngl_main;
-        mparams.use_mmap = true;
-        mparams.use_mlock = (hw.avail_ram_mb > 12000);
+        mparams.load_mode = (hw.avail_ram_mb > 12000) ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
 
         static llama_model_tensor_buft_override moe_overrides[] = {
             { "\\.ffn_.*_exps\\.", ggml_backend_cpu_buffer_type() },
@@ -98,7 +97,7 @@ public:
         if (use_draft_ && !draft_path.empty()) {
             llama_model_params d_mparams = llama_model_default_params();
             d_mparams.n_gpu_layers = hw.recommended_ngl_draft;
-            d_mparams.use_mmap = true;
+            d_mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 
             model_draft_ = llama_model_load_from_file(draft_path.c_str(), d_mparams);
             if (model_draft_) {

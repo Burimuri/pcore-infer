@@ -106,6 +106,25 @@ function Download-IfMissing {
     }
 }
 
+function Invoke-NativeCapture {
+    param([string]$Exe, [string[]]$Arguments)
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $stdout = @(& $Exe @Arguments 2> $errFile | ForEach-Object { $_.ToString() })
+        $code = $LASTEXITCODE
+        $stderr = @()
+        if (Test-Path $errFile) {
+            $stderr = @(Get-Content -Path $errFile -ErrorAction SilentlyContinue)
+        }
+        return @{ ExitCode = $code; Stdout = $stdout; Stderr = $stderr }
+    } finally {
+        $ErrorActionPreference = $prevEap
+        Remove-Item -Path $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $ReportLines = New-Object System.Collections.Generic.List[string]
 function Add-ReportLine {
     param([string]$Line)
@@ -173,19 +192,24 @@ foreach ($pairKey in $EffectivePairs) {
     Download-IfMissing -Url $entry.DraftUrl -DestPath $draftPath
 
     $confStr = $Conf.ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
-    $rawOutput = & $BenchExe $mainPath $draftPath --tokens $Tokens --reps $Reps --ctx $Ctx --conf $confStr --label $entry.Label 2>&1
-    $exitCode = $LASTEXITCODE
-    $textLines = @($rawOutput | ForEach-Object { $_.ToString() })
+    $benchArgs = @($mainPath, $draftPath, "--tokens", "$Tokens", "--reps", "$Reps", "--ctx", "$Ctx", "--conf", $confStr, "--label", $entry.Label)
+    $res = Invoke-NativeCapture -Exe $BenchExe -Arguments $benchArgs
+    $exitCode = $res.ExitCode
+    $textLines = $res.Stdout
     foreach ($line in $textLines) {
         Write-Host $line
     }
     if ($exitCode -ne 0) {
+        foreach ($line in $res.Stderr) {
+            Write-Host $line
+        }
         Add-ReportLine "### $($entry.Label)"
         Add-ReportLine ""
         Add-ReportLine "> FAILED (exit code $exitCode)"
         Add-ReportLine ""
         Add-ReportLine '```text'
         foreach ($line in $textLines) { Add-ReportLine $line }
+        foreach ($line in $res.Stderr) { Add-ReportLine $line }
         Add-ReportLine '```'
         Add-ReportLine ""
         Save-Report
@@ -234,30 +258,39 @@ if (-not $SkipCore) {
         Add-ReportLine ""
         Add-ReportLine '```text'
 
-        $testOut = & $CoreTestExe $modelPath --compare-prefill 2>&1
-        $testExit = $LASTEXITCODE
-        foreach ($line in @($testOut | ForEach-Object { $_.ToString() })) {
+        $testRes = Invoke-NativeCapture -Exe $CoreTestExe -Arguments @($modelPath, "--compare-prefill")
+        foreach ($line in $testRes.Stdout) {
             Write-Host $line
             Add-ReportLine $line
         }
-        if ($testExit -ne 0) {
+        if ($testRes.ExitCode -ne 0) {
+            foreach ($line in $testRes.Stderr) {
+                Write-Host $line
+                Add-ReportLine $line
+            }
             Add-ReportLine '```'
             Save-Report
-            throw "pcore-core-test failed for $($cm.Name) (exit $testExit)"
+            throw "pcore-core-test failed for $($cm.Name) (exit $($testRes.ExitCode))"
         }
 
-        $coreOut = & $CoreExe $modelPath "The future of local AI on CPUs is" 32 2>&1
-        $coreExit = $LASTEXITCODE
-        foreach ($line in @($coreOut | ForEach-Object { $_.ToString() })) {
+        $coreRes = Invoke-NativeCapture -Exe $CoreExe -Arguments @($modelPath, "The future of local AI on CPUs is", "32")
+        foreach ($line in $coreRes.Stdout) {
             Write-Host $line
             Add-ReportLine $line
+        }
+        if ($coreRes.ExitCode -ne 0) {
+            foreach ($line in $coreRes.Stderr) {
+                Write-Host $line
+                Add-ReportLine $line
+            }
+            Add-ReportLine '```'
+            Add-ReportLine ""
+            Save-Report
+            throw "pcore-core failed for $($cm.Name) (exit $($coreRes.ExitCode))"
         }
         Add-ReportLine '```'
         Add-ReportLine ""
         Save-Report
-        if ($coreExit -ne 0) {
-            throw "pcore-core failed for $($cm.Name) (exit $coreExit)"
-        }
     }
 }
 

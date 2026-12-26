@@ -81,20 +81,20 @@ public:
             p.recommended_ngl_draft = 999;   // Mini-Draft komplett in den VRAM (~1-2 ms!)
             p.recommended_ngl_main = 999;    // Attention + KV-Cache auf GPU
             p.use_moe_cpu_override = true;   // MoE-Experten auf P-Cores/DDR5 (CUDA-Optimal)
-            p.summary = "Hybrid CUDA + P-Cores (Draft/Attention auf GPU, MoE-Experten auf CPU)";
+            p.summary = "Hybrid CUDA + P-Cores (Draft/Attention on GPU, MoE Experts on CPU)";
 #else
             // Vulkan (AMD / Intel iGPU / dGPU): Draft in VRAM, konservativer Layer-Split
             p.is_cuda = false;
             p.recommended_ngl_draft = 999;
             p.recommended_ngl_main = 16;     // Beschleunigt Prefill & Attention ohne VRAM-Überlauf
             p.use_moe_cpu_override = false;  // Vermeidet bekannte Vulkan exps=CPU Regression
-            p.summary = "Hybrid Vulkan + P-Cores (Draft & Prefill auf GPU/iGPU, Rest auf CPU)";
+            p.summary = "Hybrid Vulkan + P-Cores (Draft & Prefill on GPU/iGPU, Rest on CPU)";
 #endif
         } else {
             p.has_gpu_backend = false;
             p.recommended_ngl_main = 0;
             p.recommended_ngl_draft = 0;
-            p.summary = "CPU-Only Full-Stack (P-Core Pinning + Q8_0 KV-Cache + 2-Stufen-Draft)";
+            p.summary = "CPU-Only Full-Stack (P-Core Pinning + Q8_0 KV-Cache + 2-Stage Draft)";
         }
 
         return p;

@@ -2,6 +2,9 @@
 
 Lokaler LLM-Chat für GGUF-Modelle in C++20. **`pcore-infer`** stellt einen Browser-Chat, eine CLI und eine Streaming-API auf Basis von llama.cpp bereit. **`pcore-core`** ist eine separate CPU-Inferenzengine mit eigenem GGUF-Lader, Tokenizer und Transformer. Der Browser-Chat verwendet **nicht** `pcore-core`.
 
+## Fertige CPU-Version herunterladen
+
+Unter [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) das **Paket für das eigene Betriebssystem** wählen, nicht „Source code“. Das Archiv enthält `pcore-infer`, `pcore-core`, diese Anleitung und Lizenztexte, aber keine Modellgewichte. Unter Windows das ZIP entpacken und im entpackten Ordner die Modell- und Startschritte unten ausführen; statt `.\build\Release\pcore-infer.exe` einfach `.\pcore-infer.exe` verwenden. Die SHA-256-Prüfsummen stehen beim jeweiligen Release.
 ## Schnellstart: Windows, CPU
 
 Voraussetzungen: x64-PC, C++20-Compiler (z. B. Visual Studio 2022 mit „Desktopentwicklung mit C++“), CMake, Git und ein kompatibles GGUF-Modell. Die eigene Engine wird auf x86 mit AVX2/FMA gebaut. Für die erste CMake-Konfiguration wird Internet benötigt, sofern die [Abhängigkeiten](third_party/README.md) nicht lokal bereitliegen.

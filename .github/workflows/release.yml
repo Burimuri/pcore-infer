@@ -2,11 +2,16 @@ name: Build Release Binaries
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Neue Release-Version (z. B. v3.0.0)'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   package:
@@ -15,35 +20,87 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            artifact: pcore-infer-windows-x64.zip
-          - os: ubuntu-latest
-            artifact: pcore-infer-linux-x64.tar.gz
-          - os: macos-latest
-            artifact: pcore-infer-macos-arm64.tar.gz
-
+            platform: windows-x64
+            ext: zip
+          - os: ubuntu-22.04
+            platform: linux-x64
+            ext: tar.gz
+          - os: macos-15
+            platform: macos-arm64
+            ext: tar.gz
     runs-on: ${{ matrix.os }}
-
+    env:
+      ARCHIVE: pcore-infer-${{ matrix.platform }}.${{ matrix.ext }}
     steps:
-      - name: Checkout with submodules
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Configure CMake (Portable CPU Build)
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DPCORE_ENABLE_VULKAN=OFF -DGGML_NATIVE=OFF
-
-      - name: Build
-        run: cmake --build build --config Release --parallel
-
-      - name: Package Windows
+      - uses: actions/checkout@v4
+      - name: Configure CPU build
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF -DGGML_NATIVE=OFF
+          -DGGML_OPENMP=OFF -DHTTPLIB_USE_OPENSSL_IF_AVAILABLE=OFF
+          -DHTTPLIB_USE_ZLIB_IF_AVAILABLE=OFF -DHTTPLIB_USE_BROTLI_IF_AVAILABLE=OFF
+          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - name: Build executables
+        run: cmake --build build --config Release --target pcore-infer pcore-core --parallel 3
+      - name: Stage programs and license notices
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p package/licenses
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp build/Release/{pcore-infer,pcore-core}.exe package/
+          else
+            cp build/{pcore-infer,pcore-core} package/
+          fi
+          cp README.md LICENSE package/
+          cp build/_deps/llama_cpp-src/LICENSE package/licenses/llama.cpp.txt
+          cp build/_deps/httplib-src/LICENSE package/licenses/cpp-httplib.txt
+          cp -r build/_deps/llama_cpp-src/licenses package/licenses/llama-third-party
+      - name: Check that the packaged programs start
+        shell: bash
+        run: |
+          cd package
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          for name, args, expected in [('pcore-infer', ['--cpu-only', '--cli'], '-m <model.gguf>'), ('pcore-core', [], 'Usage:')]:
+              exe = Path(name + ('.exe' if os.name == 'nt' else '')).resolve()
+              run = subprocess.run([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if run.returncode != 1 or expected.encode() not in run.stdout:
+                  raise SystemExit(f'{name}: exit {run.returncode}: {run.stdout!r}')
+          PY
+      - name: Archive Windows
         if: runner.os == 'Windows'
-        run: Compress-Archive -Path build\Release\pcore-infer.exe, build\Release\pcore-core.exe -DestinationPath ${{ matrix.artifact }}
-
-      - name: Package Linux/macOS
+        run: Compress-Archive -Path package\* -DestinationPath $env:ARCHIVE
+      - name: Archive Unix
         if: runner.os != 'Windows'
-        run: tar -czf ${{ matrix.artifact }} -C build pcore-infer pcore-core
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        run: tar -czf "$ARCHIVE" -C package .
+      - uses: actions/upload-artifact@v4
         with:
-          files: ${{ matrix.artifact }}
+          name: ${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish completed packages and checksums
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "pcore-infer $RELEASE_TAG – CPU Edition" \
+            --notes 'Lokaler GGUF-Chat und separate CPU-Engine. Passendes Archiv herunterladen und entpacken; kein Compiler erforderlich. Windows/Linux: x64 mit AVX2/FMA, macOS: Apple Silicon. Modelle separat herunterladen. Startanleitung und Lizenztexte liegen bei. Keine CUDA- oder Vulkan-Binaries.' \
+            *.zip *.tar.gz SHA256SUMS.txt

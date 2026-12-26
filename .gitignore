@@ -1,0 +1,27 @@
+# Build directories
+build/
+out/
+cmake-build-*/
+
+# Compiled binaries & object files
+*.exe
+*.dll
+*.so
+*.dylib
+*.obj
+*.o
+*.pdb
+*.lib
+*.a
+
+# Downloaded LLM models & caches
+models/
+*.gguf
+*.bin
+
+# IDE / OS files
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

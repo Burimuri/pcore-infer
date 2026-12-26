@@ -1,0 +1,66 @@
+cmake_minimum_required(VERSION 3.16)
+project(pcore_infer LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+include(FetchContent)
+FetchContent_Declare(
+    httplib
+    GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
+    GIT_TAG v0.18.3
+)
+FetchContent_MakeAvailable(httplib)
+
+# Optionale GPU-Backends für Hybrid-Modus (Standard: Vulkan AN für maximale PC-Kompatibilität)
+option(PCORE_ENABLE_VULKAN "Enable Vulkan iGPU/dGPU backend" ON)
+option(PCORE_ENABLE_CUDA   "Enable NVIDIA CUDA backend" OFF)
+
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+set(GGML_VULKAN ${PCORE_ENABLE_VULKAN} CACHE BOOL "" FORCE)
+set(GGML_CUDA ${PCORE_ENABLE_CUDA} CACHE BOOL "" FORCE)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp/CMakeLists.txt")
+    add_subdirectory(third_party/llama.cpp)
+else()
+    FetchContent_Declare(llama_cpp
+        GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
+        GIT_TAG b6500
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(llama_cpp)
+endif()
+
+if(MSVC)
+    add_compile_options(/O2 /fp:fast /W3)
+else()
+    add_compile_options(-O3 -ffast-math -Wall -Wextra)
+endif()
+
+# 1. Endnutzer-Produkt (Web-UI, OpenAI-API, Hybrid-Orchestrierung)
+add_executable(pcore-infer src/main.cpp)
+target_include_directories(pcore-infer PRIVATE src)
+target_link_libraries(pcore-infer PRIVATE llama httplib::httplib)
+
+if(WIN32)
+    target_link_libraries(pcore-infer PRIVATE ws2_32)
+endif()
+
+# Real-model comparison; kept out of the default end-user build.
+add_executable(pcore-chat-bench EXCLUDE_FROM_ALL src/bench_chat.cpp)
+target_link_libraries(pcore-chat-bench PRIVATE llama)
+
+# 2. 100% eigene Zero-Dependency Engine (pcore-core)
+add_executable(pcore-core src/core/main_core.cpp)
+add_executable(pcore-core-test EXCLUDE_FROM_ALL src/test_core.cpp)
+foreach(target pcore-core pcore-core-test)
+    target_include_directories(${target} PRIVATE src)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /arch:AVX2)
+    else()
+        target_compile_options(${target} PRIVATE -mavx2 -mfma)
+    endif()
+endforeach()

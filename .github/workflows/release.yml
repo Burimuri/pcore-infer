@@ -1,0 +1,49 @@
+name: Build Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: pcore-infer-windows-x64.zip
+          - os: ubuntu-latest
+            artifact: pcore-infer-linux-x64.tar.gz
+          - os: macos-latest
+            artifact: pcore-infer-macos-arm64.tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CMake (Portable CPU Build)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DPCORE_ENABLE_VULKAN=OFF -DGGML_NATIVE=OFF
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path build\Release\pcore-infer.exe, build\Release\pcore-core.exe -DestinationPath ${{ matrix.artifact }}
+
+      - name: Package Linux/macOS
+        if: runner.os != 'Windows'
+        run: tar -czf ${{ matrix.artifact }} -C build pcore-infer pcore-core
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifact }}

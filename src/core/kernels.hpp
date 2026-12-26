@@ -21,7 +21,7 @@ namespace pcore::core {
 
 inline float fp16_to_fp32(uint16_t h) {
 #if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
-    return _cvtsh_ss(h);
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 #elif defined(__ARM_FP16_FORMAT_IEEE) || (defined(__APPLE__) && defined(__aarch64__))
     __fp16 f16;
     std::memcpy(&f16, &h, sizeof(f16));

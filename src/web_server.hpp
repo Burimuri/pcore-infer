@@ -759,7 +759,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.5 — Local AI</title>
+<title>pcore-infer v3.6 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -868,7 +868,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
     <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
-    <strong>&#9889; pcore-infer v3.5</strong>
+    <strong>&#9889; pcore-infer v3.6</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
@@ -1073,8 +1073,13 @@ function renderBlocks(text){
     return out;
   }).join('');
 }
-function renderMarkdown(full){
+function renderMarkdown(full, tStart, tEnd){
   let html = '', src = String(full || '');
+  const sTag = (tStart !== undefined) ? tStart : activeThinkStart;
+  const eTag = (tEnd !== undefined) ? tEnd : activeThinkEnd;
+  if(sTag && eTag && sTag !== '<think>'){
+    src = src.split(sTag + '\n').join('<think>').split(sTag).join('<think>').split(eTag).join('</think>');
+  }
   src = src.split('<|channel>thought\n').join('<think>')
            .split('<|channel>thought').join('<think>')
            .split('<channel|>').join('</think>');
@@ -1179,6 +1184,8 @@ function updateProgress(dl){
 async function refreshInfo(){
   const d = await fetch('/api/info').then(r => r.json());
   activeModelName = d.loaded ? (d.active_model || 'Local model') : '';
+  activeThinkStart = d.think_start || '';
+  activeThinkEnd = d.think_end || '';
   applyHw(d);
   document.getElementById('active-model').textContent = d.loaded ? ('Active: ' + activeModelName) : 'No model loaded';
   updateChatModelBar();
@@ -1341,7 +1348,7 @@ document.getElementById('f').onsubmit = async (e) => {
   }
   statsEl.innerHTML = statsHtml;
   if(full){
-    const botMsg = {role:'assistant', content:full, model:usedModel, stats:statsHtml};
+    const botMsg = {role:'assistant', content:full, model:usedModel, stats:statsHtml, ts:activeThinkStart, te:activeThinkEnd};
     history.push(botMsg);
     cur.messages.push(botMsg);
     recordChatModel(cur, usedModel);
@@ -1449,6 +1456,8 @@ const CHATS_KEY = 'pcore_chats_v1';
 let chats = [];
 let activeChatId = null;
 let activeModelName = '';
+let activeThinkStart = '';
+let activeThinkEnd = '';
 
 function toggleSidebar(){
   document.getElementById('sidebar').classList.toggle('hidden');
@@ -1555,7 +1564,7 @@ async function openChat(id){
       }
       const be = document.createElement('div');
       be.className = 'msg-body';
-      be.innerHTML = renderMarkdown(m.content || '');
+      be.innerHTML = renderMarkdown(m.content || '', m.ts || '', m.te || '');
       bot.appendChild(be);
       if(m.stats){
         const se = document.createElement('div');
@@ -1677,7 +1686,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.5\""
+            os << "{\"version\":\"3.6\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"ram_mb\":" << hw.total_ram_mb
                << ",\"loaded\":" << (engine.is_loaded() ? "true" : "false")
@@ -1685,6 +1694,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                << ",\"has_neural_draft\":" << (engine.has_neural_draft() ? "true" : "false")
                << ",\"neural_auto_paused\":" << (engine.neural_auto_paused() ? "true" : "false")
                << ",\"supports_thinking_toggle\":" << (engine.supports_thinking_toggle() ? "true" : "false")
+               << ",\"think_start\":\"" << json_escape(engine.think_start_tag()) << "\""
+               << ",\"think_end\":\"" << json_escape(engine.think_end_tag()) << "\""
                << ",\"compute_mode\":\"" << compute_mode_name(hw.compute_mode) << "\""
                << ",\"requested_mode\":\"" << compute_mode_name(hw.requested_mode) << "\""
                << ",\"gpu_available\":" << (hw.gpu_available ? "true" : "false")
@@ -2274,7 +2285,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.5 ready!\n";
+    std::cout << "  pcore-infer v3.6 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

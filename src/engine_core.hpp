@@ -1,6 +1,7 @@
 #pragma once
 #include "llama.h"
 #include "ggml-cpu.h"
+#include "chat.h"
 #include "hardware_auto.hpp"
 #include "zero_draft.hpp"
 
@@ -251,20 +252,48 @@ public:
             }
         }
 
-        const char* tmpl = llama_model_chat_template(model_main_, nullptr);
-        const bool is_gemma4 = (tmpl != nullptr) && (std::strstr(tmpl, "<|turn>") != nullptr);
-        const bool think_cap = (tmpl != nullptr) &&
-            (std::strstr(tmpl, "<think>") != nullptr ||
-             std::strstr(tmpl, "enable_thinking") != nullptr ||
-             std::strstr(tmpl, "<|channel>thought") != nullptr ||
-             std::strstr(tmpl, "<|think|>") != nullptr);
-        std::string fname = std::filesystem::path(main_path).filename().string();
-        for (char& ch : fname) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        bool think_cap = false;
+        std::string t_start;
+        std::string t_end;
+        std::vector<std::string> t_ends;
+        std::vector<std::string> add_stops;
+        try {
+            chat_tmpls_ = common_chat_templates_init(model_main_, "");
+            if (chat_tmpls_) {
+                common_chat_templates_inputs probe;
+                common_chat_msg m;
+                m.role = "user";
+                m.content = "test";
+                probe.messages = {m};
+                probe.add_generation_prompt = true;
+                probe.use_jinja = true;
+                probe.enable_thinking = true;
+                probe.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+                probe.add_bos = llama_vocab_get_add_bos(vocab_main_);
+                probe.add_eos = llama_vocab_get_add_eos(vocab_main_);
+                const common_chat_params cp = common_chat_templates_apply(chat_tmpls_.get(), probe);
+                think_cap = cp.supports_thinking;
+                t_start = cp.thinking_start_tag;
+                t_ends = cp.thinking_end_tags;
+                if (!t_ends.empty()) t_end = t_ends.front();
+                add_stops = cp.additional_stops;
+                std::cerr << "[pcore] Chat template: Jinja2"
+                          << (think_cap ? (" (thinking: " + t_start + " ... " + t_end + ")") : "")
+                          << "\n";
+            }
+        } catch (const std::exception& e) {
+            chat_tmpls_.reset();
+            std::cerr << "[pcore] WARNING: Jinja2 template init failed (" << e.what()
+                      << "); falling back to built-in llama.cpp formatter.\n";
         }
-        is_gemma4_.store(is_gemma4, std::memory_order_relaxed);
         think_capable_.store(think_cap, std::memory_order_relaxed);
-        qwen3_soft_switch_.store(think_cap && fname.find("qwen3") != std::string::npos, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> hlock(hw_mu_);
+            think_start_tag_ = t_start;
+            think_end_tag_ = t_end;
+        }
+        think_end_tags_ = std::move(t_ends);
+        additional_stops_ = std::move(add_stops);
 
         batch_main_ = llama_batch_init(n_batch_, 0, 1);
         if (ctx_draft_) batch_draft_ = llama_batch_init(n_batch_, 0, 1);
@@ -328,6 +357,14 @@ public:
     bool supports_thinking_toggle() const {
         return think_capable_.load(std::memory_order_relaxed);
     }
+    std::string think_start_tag() const {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return think_start_tag_;
+    }
+    std::string think_end_tag() const {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return think_end_tag_;
+    }
     std::string last_error() const {
         std::lock_guard<std::mutex> lock(hw_mu_);
         return last_error_;
@@ -384,32 +421,7 @@ public:
             (cfg.draft_mode == DraftMode::Auto || cfg.draft_mode == DraftMode::Neural);
         const bool allow_auto_gate = (cfg.draft_mode == DraftMode::Auto);
 
-        std::string formatted;
-        if (is_gemma4_.load(std::memory_order_relaxed) && !cfg.raw_mode) {
-            formatted = format_chat(messages, false, cfg.disable_thinking);
-        } else if (cfg.disable_thinking && !cfg.raw_mode && think_capable_.load(std::memory_order_relaxed)) {
-            if (qwen3_soft_switch_.load(std::memory_order_relaxed)) {
-                std::vector<ChatMessage> copy = messages;
-                for (auto it = copy.rbegin(); it != copy.rend(); ++it) {
-                    if (it->role == "user") {
-                        it->content += " /no_think";
-                        break;
-                    }
-                }
-                formatted = format_chat(copy, false, true);
-            } else {
-                formatted = format_chat(messages, false, true);
-            }
-            const std::string open_tag = "<think>\n";
-            if (formatted.size() >= open_tag.size() &&
-                formatted.compare(formatted.size() - open_tag.size(), open_tag.size(), open_tag) == 0) {
-                formatted += "\n</think>\n\n";
-            } else {
-                formatted += "<think>\n\n</think>\n\n";
-            }
-        } else {
-            formatted = format_chat(messages, cfg.raw_mode, cfg.disable_thinking);
-        }
+        std::string formatted = format_chat(messages, cfg.raw_mode, cfg.disable_thinking);
         std::vector<llama_token> tokens(formatted.size() + 64);
         int n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
                                       tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
@@ -470,8 +482,37 @@ public:
             }
             observed_tokens_ = history.size();
         }
+        std::string stop_tail;
+        bool hit_stop = false;
+        size_t max_stop_len = 0;
+        for (const auto& s : additional_stops_) {
+            max_stop_len = (std::max)(max_stop_len, s.size());
+        }
         auto emit = [&](llama_token t) {
-            on_token(token_to_str(t));
+            const std::string piece = token_to_str(t);
+            if (!additional_stops_.empty() && !piece.empty()) {
+                stop_tail += piece;
+                for (const auto& s : additional_stops_) {
+                    if (!s.empty()) {
+                        const size_t pos = stop_tail.find(s);
+                        if (pos != std::string::npos) {
+                            hit_stop = true;
+                            const size_t prev_len = stop_tail.size() - piece.size();
+                            if (pos > prev_len) {
+                                on_token(piece.substr(0, pos - prev_len));
+                            }
+                            if (output_ids) output_ids->push_back(t);
+                            history.push_back(t);
+                            ++stats.tokens_generated;
+                            return;
+                        }
+                    }
+                }
+                if (stop_tail.size() > max_stop_len + 64) {
+                    stop_tail.erase(0, stop_tail.size() - (max_stop_len + 64));
+                }
+            }
+            on_token(piece);
             if (output_ids) output_ids->push_back(t);
             history.push_back(t);
             if (allow_ngram) {
@@ -523,7 +564,7 @@ public:
             }
 
             emit(current_tok);
-            if (stats.tokens_generated >= cfg.max_tokens) break;
+            if (hit_stop || stats.tokens_generated >= cfg.max_tokens) break;
 
             const int ctx_room = std::max(0, n_ctx_ - n_past_main - 2);
             const int max_ngram_allowed = std::min(16, ctx_room);
@@ -605,7 +646,7 @@ public:
                         accepted++;
                         stats.draft_hits++;
                         emit(next_tok);
-                        if (stats.tokens_generated >= cfg.max_tokens) break;
+                        if (hit_stop || stats.tokens_generated >= cfg.max_tokens) break;
                         next_tok = greedy_penalized(llama_get_logits_ith(ctx_main_, static_cast<int32_t>(i + 1)),
                                                     history, cfg.repeat_penalty);
                     } else {
@@ -613,6 +654,7 @@ public:
                     }
                 }
             }
+            if (hit_stop) break;
 
             if (allow_auto_gate && ran_neural_this_step && !auto_neural_paused_) {
                 neural_draft_ms_ += dt_draft_ms;
@@ -734,9 +776,15 @@ private:
         neural_main_ms_ = 0.0;
         neural_hits_total_ = 0;
         auto_neural_paused_ = false;
-        is_gemma4_.store(false, std::memory_order_relaxed);
+        chat_tmpls_.reset();
+        think_end_tags_.clear();
+        additional_stops_.clear();
         think_capable_.store(false, std::memory_order_relaxed);
-        qwen3_soft_switch_.store(false, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> hlock(hw_mu_);
+            think_start_tag_.clear();
+            think_end_tag_.clear();
+        }
         model_name_.clear();
     }
 
@@ -787,9 +835,10 @@ private:
         return s.substr(a, b - a);
     }
 
-    static std::string strip_assistant_thinking(const std::string& s) {
+    std::string strip_assistant_thinking(const std::string& s) const {
         std::string out = s;
         auto remove_span = [&](const std::string& open_tag, const std::string& close_tag) {
+            if (open_tag.empty() || close_tag.empty()) return;
             size_t pos = 0;
             while ((pos = out.find(open_tag, pos)) != std::string::npos) {
                 const size_t end = out.find(close_tag, pos + open_tag.size());
@@ -799,55 +848,49 @@ private:
         };
         remove_span("<|channel>thought", "<channel|>");
         remove_span("<think>", "</think>");
+        if (!think_start_tag_.empty()) {
+            for (const auto& end_tag : think_end_tags_) {
+                remove_span(think_start_tag_, end_tag);
+            }
+        }
         return trim_ws(out);
-    }
-
-    static std::string format_gemma4_chat(const std::vector<ChatMessage>& msgs, bool disable_thinking) {
-        std::string out;
-        size_t start_idx = 0;
-        const bool has_system = !msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer");
-        const bool enable_thinking = !disable_thinking;
-
-        if (has_system || enable_thinking) {
-            out += "<|turn>system\n";
-            if (enable_thinking) {
-                out += "<|think|>\n";
-            }
-            if (has_system) {
-                out += trim_ws(msgs[0].content);
-                start_idx = 1;
-            }
-            out += "<turn|>\n";
-        }
-
-        for (size_t i = start_idx; i < msgs.size(); ++i) {
-            const auto& m = msgs[i];
-            if (m.role == "system" || m.role == "developer") {
-                out += "<|turn>system\n" + trim_ws(m.content) + "<turn|>\n";
-            } else if (m.role == "assistant" || m.role == "model") {
-                out += "<|turn>model\n" + strip_assistant_thinking(m.content) + "<turn|>\n";
-            } else {
-                out += "<|turn>user\n" + trim_ws(m.content) + "<turn|>\n";
-            }
-        }
-
-        out += "<|turn>model\n";
-        if (disable_thinking) {
-            out += "<|channel>thought\n<channel|>";
-        }
-        return out;
     }
 
     std::string format_chat(const std::vector<ChatMessage>& msgs, bool raw, bool disable_thinking = false) const {
         if (raw) return msgs.back().content;
+
+        // Primary path: llama.cpp's official Jinja2 template engine supports every GGUF model
+        // (Gemma 4, Qwen3/3.5/3.6/3.8, GLM-4, gpt-oss, LFM2.5, DeepSeek-R1, SmolLM3, Mistral, Llama, ...).
+        if (chat_tmpls_) {
+            try {
+                common_chat_templates_inputs inputs;
+                inputs.messages.reserve(msgs.size());
+                for (const auto& m : msgs) {
+                    common_chat_msg cm;
+                    cm.role = (m.role == "model") ? "assistant" : m.role;
+                    cm.content = (cm.role == "assistant") ? strip_assistant_thinking(m.content) : m.content;
+                    inputs.messages.push_back(std::move(cm));
+                }
+                inputs.add_generation_prompt = true;
+                inputs.use_jinja = true;
+                inputs.enable_thinking = !disable_thinking;
+                inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+                inputs.add_bos = vocab_main_ && llama_vocab_get_add_bos(vocab_main_);
+                inputs.add_eos = vocab_main_ && llama_vocab_get_add_eos(vocab_main_);
+                const common_chat_params cp = common_chat_templates_apply(chat_tmpls_.get(), inputs);
+                const std::string rendered = cp.prompt.str();
+                if (!rendered.empty()) {
+                    return rendered;
+                }
+            } catch (const std::exception& e) {
+                std::cerr << "[pcore] WARNING: Jinja2 chat template failed (" << e.what()
+                          << "); falling back to built-in llama.cpp formatter.\n";
+            }
+        }
+
+        // Secondary fallback: legacy built-in C formatter in llama.cpp.
         const char* tmpl = llama_model_chat_template(model_main_, nullptr);
         if (!tmpl) return msgs.back().content;
-
-        // llama_chat_apply_template() in llama.cpp v1.2.0 only recognizes legacy <start_of_turn>
-        // (Gemma 1-3) and fails silently on Gemma 4's <|turn> template.
-        if (std::strstr(tmpl, "<|turn>") != nullptr) {
-            return format_gemma4_chat(msgs, disable_thinking);
-        }
 
         std::vector<llama_chat_message> c_msgs;
         c_msgs.reserve(msgs.size());
@@ -996,9 +1039,12 @@ private:
     mutable std::mutex mu_;
     mutable std::mutex hw_mu_;
     std::atomic<bool> cancel_requested_{false};
-    std::atomic<bool> is_gemma4_{false};
     std::atomic<bool> think_capable_{false};
-    std::atomic<bool> qwen3_soft_switch_{false};
+    common_chat_templates_ptr chat_tmpls_;
+    std::string think_start_tag_;
+    std::string think_end_tag_;
+    std::vector<std::string> think_end_tags_;
+    std::vector<std::string> additional_stops_;
     mutable std::mt19937 rng_{std::random_device{}()};
     mutable std::vector<std::pair<float, llama_token>> sample_cands_;
     mutable std::vector<double> sample_probs_;

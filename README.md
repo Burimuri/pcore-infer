@@ -63,11 +63,11 @@ cmake --build build --target pcore-infer pcore-core -j
 
 Switchable mid-chat next to the input box (without reloading the model) and persisted in `localStorage`:
 
-- **`fast`:** Disables `<think>` reasoning (appends `/no_think` on Qwen3 models and closes `<think>` tags on think-capable templates), uses aggressive drafting (`conf = 0.45`), and caps `max_tokens` at `512`.
+- **`fast`:** Disables reasoning natively via the model's Jinja2 template (`enable_thinking = false` for Gemma 4, Qwen3/3.5, SmolLM3, GLM-4.7, DeepSeek-R1, etc.), uses aggressive drafting (`conf = 0.45`), and caps `max_tokens` at `512`.
 - **`balanced` (default):** Normal reasoning and adaptive auto-drafting.
 - **`max` (`Max Quality`):** Full reasoning enabled with conservative drafting (`conf = 0.75`) and a generous `max_tokens` floor (`>= 2048`).
 
-The browser UI includes a collapsible **Saved Chats** sidebar (persisted in `chats.json` and `localStorage`, showing which AI started each chat and letting you continue any chat with the same or a different model), a header **Compute Mode** segmented switch (`Hybrid (GPU + CPU)` | `GPU Only` | `CPU Only`, freely switchable anytime on GPU-capable builds and disabling GPU modes with a tooltip on CPU-only builds), a dynamic hardware status badge, the **Fast | Balanced | Max Quality** switch next to the input box, a **Settings** drawer (System Prompt, Drafting Mode, KV-Cache Quant, Max Tokens, Temperature, Top-P), offline **Markdown rendering** with code-block Copy buttons, collapsible `<think>` / Gemma 4 `<|channel>thought` reasoning blocks, a **Stop** button for mid-generation cancellation, live `tok/s` & draft-hit stats, automatic detection of custom `models/*.gguf` files, and 1-click model deletion.
+The browser UI includes a collapsible **Saved Chats** sidebar (persisted in `chats.json` and `localStorage`, showing which AI started each chat and letting you continue any chat with the same or a different model), a header **Compute Mode** segmented switch (`Hybrid (GPU + CPU)` | `GPU Only` | `CPU Only`, freely switchable anytime on GPU-capable builds and disabling GPU modes with a tooltip on CPU-only builds), a dynamic hardware status badge, the **Fast | Balanced | Max Quality** switch next to the input box, a **Settings** drawer (System Prompt, Drafting Mode, KV-Cache Quant, Max Tokens, Temperature, Top-P), offline **Markdown rendering** with code-block Copy buttons, collapsible model-agnostic reasoning blocks (detected dynamically from each model's Jinja2 template), a **Stop** button for mid-generation cancellation, live `tok/s` & draft-hit stats, automatic detection of custom `models/*.gguf` files, and 1-click model deletion.
 
 `GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` supports both SSE streaming (`stream: true`, default, with `pcore_stats`) and non-streaming JSON responses (`stream: false`), plus optional `max_tokens`, `temperature`, `top_p`, `draft_mode`, `quality` (`fast|balanced|max`), `compute_mode` (`hybrid|gpu|cpu`), and CORS preflight (`OPTIONS`). Example while the server is running (Bash):
 
@@ -82,7 +82,7 @@ Full OpenAI API compatibility is not claimed. The web presets download models fr
 
 | Component | Responsibility |
 | --- | --- |
-| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp integration, dynamic offload execution, `QualityPreset` & Qwen3 `/no_think`, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
+| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp + `llama-common` Jinja2 chat templates (`enable_thinking`, dynamic thinking/stop tags), dynamic offload execution, `QualityPreset`, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
 | [`src/offload_plan.hpp`](src/offload_plan.hpp) | Pure VRAM budget planner (1,200 MB reserve, draft+KV-first allocation, MoE CPU override heuristic, GPU-only warnings) |
 | [`src/zero_draft.hpp`](src/zero_draft.hpp) | Direct prompt-suffix lookup (4-/3-gram verbatim spans) with hash-map N-gram fallback |
 | [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Runtime ggml GPU/VRAM probing, GGUF layout inspection, `ComputeMode` detection, context size, and hardware summary |

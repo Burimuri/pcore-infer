@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -101,12 +103,19 @@ public:
 
             model_draft_ = llama_model_load_from_file(draft_path.c_str(), d_mparams);
             if (model_draft_) {
-                int32_t n_vocab_d = llama_vocab_n_tokens(llama_model_get_vocab(model_draft_));
-                if (n_vocab_d == n_vocab_) {
+                const llama_vocab* v_draft = llama_model_get_vocab(model_draft_);
+                if (vocabs_compatible(vocab_main_, v_draft)) {
                     llama_context_params dparams = cparams;
                     dparams.n_threads = hw.draft_threads;
                     dparams.n_threads_batch = hw.draft_threads;
                     ctx_draft_ = llama_init_from_model(model_draft_, dparams);
+                    if (ctx_draft_) {
+                        vocab_draft_ = v_draft;
+                        n_vocab_draft_ = llama_vocab_n_tokens(v_draft);
+                    } else {
+                        llama_model_free(model_draft_);
+                        model_draft_ = nullptr;
+                    }
                 } else {
                     llama_model_free(model_draft_);
                     model_draft_ = nullptr;
@@ -240,17 +249,21 @@ public:
                         int chunk = std::min(n_batch_, hist_len - n_past_draft_);
                         batch_draft_.n_tokens = 0;
                         for (int i = 0; i < chunk; ++i) {
+                            llama_token tok = static_cast<llama_token>(history[n_past_draft_ + i]);
+                            if (tok < 0 || tok >= n_vocab_draft_) { ok = false; break; }
                             bool last = (n_past_draft_ + i == hist_len - 1);
-                            batch_add(batch_draft_, static_cast<llama_token>(history[n_past_draft_ + i]), n_past_draft_ + i, last);
+                            batch_add(batch_draft_, tok, n_past_draft_ + i, last);
                         }
-                        if (llama_decode(ctx_draft_, batch_draft_) != 0) { ok = false; break; }
+                        if (!ok || llama_decode(ctx_draft_, batch_draft_) != 0) { ok = false; break; }
                         n_past_draft_ += chunk;
                     }
                     if (ok) {
                         auto d_res = sample_conf(
                             llama_get_logits_ith(ctx_draft_, batch_draft_.n_tokens - 1));
                         for (int k = 0; k < max_allowed; ++k) {
+                            if (d_res.token < 0 || d_res.token >= n_vocab_) break;
                             if (llama_vocab_is_eog(vocab_main_, d_res.token)) break;
+                            if (vocab_draft_ && llama_vocab_is_eog(vocab_draft_, d_res.token)) break;
                             if (d_res.prob < conf_threshold) break;
                             guessed.push_back(d_res.token);
                             if (k + 1 >= max_allowed || n_past_draft_ + 1 >= n_ctx_) break;
@@ -334,9 +347,37 @@ private:
         if (model_draft_) { llama_model_free(model_draft_); model_draft_ = nullptr; }
         if (ctx_main_) { llama_free(ctx_main_); ctx_main_ = nullptr; }
         if (model_main_) { llama_model_free(model_main_); model_main_ = nullptr; }
+        vocab_main_ = nullptr;
+        vocab_draft_ = nullptr;
+        n_vocab_ = 0;
+        n_vocab_draft_ = 0;
         cached_tokens_.clear();
         n_past_draft_ = 0;
         model_name_.clear();
+    }
+
+    static bool vocabs_compatible(const llama_vocab* main_v, const llama_vocab* draft_v) {
+        if (!main_v || !draft_v) return false;
+        if (llama_vocab_type(main_v) != llama_vocab_type(draft_v)) return false;
+        if (llama_vocab_get_add_bos(main_v) != llama_vocab_get_add_bos(draft_v) ||
+            (llama_vocab_get_add_bos(main_v) && llama_vocab_bos(main_v) != llama_vocab_bos(draft_v))) {
+            return false;
+        }
+        if (llama_vocab_get_add_eos(main_v) != llama_vocab_get_add_eos(draft_v) ||
+            (llama_vocab_get_add_eos(main_v) && llama_vocab_eos(main_v) != llama_vocab_eos(draft_v))) {
+            return false;
+        }
+        const int32_t n_main = llama_vocab_n_tokens(main_v);
+        const int32_t n_draft = llama_vocab_n_tokens(draft_v);
+        if (n_main <= 0 || n_draft <= 0 || std::abs(n_main - n_draft) > 256) return false;
+        const int32_t n_cmp = std::min(n_main, n_draft);
+        for (int32_t i = 5; i < n_cmp; ++i) {
+            const char* tm = llama_vocab_get_text(main_v, i);
+            const char* td = llama_vocab_get_text(draft_v, i);
+            if ((tm == nullptr) != (td == nullptr)) return false;
+            if (tm && std::strcmp(tm, td) != 0) return false;
+        }
+        return true;
     }
 
     static void batch_add(llama_batch& b, llama_token tok, int pos, bool logits) {
@@ -378,23 +419,30 @@ private:
         return (n > 0) ? std::string(buf.data(), static_cast<size_t>(n)) : msgs.back().content;
     }
 
+    static llama_token greedy_vocab(const float* logits, int32_t n_vocab) {
+        return static_cast<llama_token>(std::max_element(logits, logits + n_vocab) - logits);
+    }
+
     llama_token greedy(const float* logits) const {
-        return static_cast<llama_token>(std::max_element(logits, logits + n_vocab_) - logits);
+        return greedy_vocab(logits, n_vocab_);
     }
 
     llama_token greedy_penalized(float* logits, std::span<const llama_token> history) const {
         // Jede Ziel-Logit-Zeile wird genau einmal ausgewertet und danach verworfen.
         for (llama_token id : history.last(std::min<size_t>(64, history.size()))) {
-            logits[id] = logits[id] > 0.0f ? logits[id] / 1.08f : logits[id] * 1.08f;
+            if (id >= 0 && id < n_vocab_) {
+                logits[id] = logits[id] > 0.0f ? logits[id] / 1.08f : logits[id] * 1.08f;
+            }
         }
         return greedy(logits);
     }
 
     SampleResult sample_conf(const float* src) const {
-        const llama_token best_id = greedy(src);
+        const int32_t nv = (n_vocab_draft_ > 0) ? n_vocab_draft_ : n_vocab_;
+        const llama_token best_id = greedy_vocab(src, nv);
         const float max_val = src[best_id];
         double sum_exp = 0.0;
-        for (int32_t i = 0; i < n_vocab_; ++i) {
+        for (int32_t i = 0; i < nv; ++i) {
             float diff = src[i] - max_val;
             if (diff > -20.0f) sum_exp += std::exp(static_cast<double>(diff));
         }
@@ -410,11 +458,13 @@ private:
     llama_model* model_draft_ = nullptr;
     llama_context* ctx_draft_ = nullptr;
     const llama_vocab* vocab_main_ = nullptr;
+    const llama_vocab* vocab_draft_ = nullptr;
     llama_batch batch_main_{};
     llama_batch batch_draft_{};
     std::vector<llama_token> cached_tokens_;
     int n_past_draft_ = 0;
     int32_t n_vocab_ = 0;
+    int32_t n_vocab_draft_ = 0;
     int n_ctx_ = 4096;
     const int n_batch_ = 512;
     bool use_draft_ = true;

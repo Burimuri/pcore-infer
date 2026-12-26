@@ -18,8 +18,11 @@ $ErrorActionPreference = "Stop"
 
 $EffectivePairs = New-Object System.Collections.Generic.List[string]
 foreach ($p in $Pairs) {
-    if (-not $EffectivePairs.Contains($p)) {
-        $EffectivePairs.Add($p)
+    foreach ($part in ($p -split ",")) {
+        $trimmed = $part.Trim()
+        if ($trimmed.Length -gt 0 -and -not $EffectivePairs.Contains($trimmed)) {
+            $EffectivePairs.Add($trimmed)
+        }
     }
 }
 if ($Include70B -and -not $EffectivePairs.Contains("llama3.3-70b")) {
@@ -106,22 +109,79 @@ function Download-IfMissing {
     }
 }
 
-function Invoke-NativeCapture {
-    param([string]$Exe, [string[]]$Arguments)
-    $errFile = [System.IO.Path]::GetTempFileName()
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $stdout = @(& $Exe @Arguments 2> $errFile | ForEach-Object { $_.ToString() })
-        $code = $LASTEXITCODE
-        $stderr = @()
-        if (Test-Path $errFile) {
-            $stderr = @(Get-Content -Path $errFile -ErrorAction SilentlyContinue)
+function Format-WinArg {
+    param([string]$Arg)
+    if ($null -eq $Arg -or $Arg.Length -eq 0) {
+        return '""'
+    }
+    if ($Arg -notmatch '[\s"]') {
+        return $Arg
+    }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Arg.ToCharArray()) {
+        if ($ch -eq '\') {
+            $backslashes++
+        } elseif ($ch -eq '"') {
+            [void]$sb.Append(('\' * ($backslashes * 2 + 1)))
+            [void]$sb.Append('"')
+            $backslashes = 0
+        } else {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append(('\' * $backslashes))
+                $backslashes = 0
+            }
+            [void]$sb.Append($ch)
         }
-        return @{ ExitCode = $code; Stdout = $stdout; Stderr = $stderr }
+    }
+    if ($backslashes -gt 0) {
+        [void]$sb.Append(('\' * ($backslashes * 2)))
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Invoke-NativeCapture {
+    param(
+        [string]$Exe,
+        [string[]]$Arguments,
+        [switch]$StreamStdout
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = (($Arguments | ForEach-Object { Format-WinArg $_ }) -join ' ')
+    $psi.WorkingDirectory = (Get-Location).Path
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $stdoutList = New-Object System.Collections.Generic.List[string]
+    try {
+        [void]$proc.Start()
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+            $stdoutList.Add($line)
+            if ($StreamStdout) {
+                Write-Host $line
+            }
+        }
+        $proc.WaitForExit()
+        $errText = $stderrTask.GetAwaiter().GetResult()
+        $stderrLines = @()
+        if ($errText -and $errText.Length -gt 0) {
+            $stderrLines = @($errText -split "\r?\n" | Where-Object { $_ -ne $null })
+        }
+        return @{
+            ExitCode = $proc.ExitCode
+            Stdout   = @($stdoutList)
+            Stderr   = $stderrLines
+        }
     } finally {
-        $ErrorActionPreference = $prevEap
-        Remove-Item -Path $errFile -Force -ErrorAction SilentlyContinue
+        $proc.Dispose()
     }
 }
 
@@ -193,12 +253,9 @@ foreach ($pairKey in $EffectivePairs) {
 
     $confStr = $Conf.ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
     $benchArgs = @($mainPath, $draftPath, "--tokens", "$Tokens", "--reps", "$Reps", "--ctx", "$Ctx", "--conf", $confStr, "--label", $entry.Label)
-    $res = Invoke-NativeCapture -Exe $BenchExe -Arguments $benchArgs
+    $res = Invoke-NativeCapture -Exe $BenchExe -Arguments $benchArgs -StreamStdout
     $exitCode = $res.ExitCode
     $textLines = $res.Stdout
-    foreach ($line in $textLines) {
-        Write-Host $line
-    }
     if ($exitCode -ne 0) {
         foreach ($line in $res.Stderr) {
             Write-Host $line
@@ -258,9 +315,8 @@ if (-not $SkipCore) {
         Add-ReportLine ""
         Add-ReportLine '```text'
 
-        $testRes = Invoke-NativeCapture -Exe $CoreTestExe -Arguments @($modelPath, "--compare-prefill")
+        $testRes = Invoke-NativeCapture -Exe $CoreTestExe -Arguments @($modelPath, "--compare-prefill") -StreamStdout
         foreach ($line in $testRes.Stdout) {
-            Write-Host $line
             Add-ReportLine $line
         }
         if ($testRes.ExitCode -ne 0) {
@@ -273,9 +329,8 @@ if (-not $SkipCore) {
             throw "pcore-core-test failed for $($cm.Name) (exit $($testRes.ExitCode))"
         }
 
-        $coreRes = Invoke-NativeCapture -Exe $CoreExe -Arguments @($modelPath, "The future of local AI on CPUs is", "32")
+        $coreRes = Invoke-NativeCapture -Exe $CoreExe -Arguments @($modelPath, "The future of local AI on CPUs is", "32") -StreamStdout
         foreach ($line in $coreRes.Stdout) {
-            Write-Host $line
             Add-ReportLine $line
         }
         if ($coreRes.ExitCode -ne 0) {

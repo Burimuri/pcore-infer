@@ -340,10 +340,10 @@ int main(int argc, char** argv) try {
         const double base_tps = summary[0][sc].decode_tps;
         for (int mode = 0; mode < kModes; ++mode) {
             const auto& row = summary[mode][sc];
-            const std::string speedup = (base_tps > 0.0) ? (fmt_fixed(row.decode_tps / base_tps, 2) + "x") : "—";
+            const std::string speedup = (base_tps > 0.0) ? (fmt_fixed(row.decode_tps / base_tps, 2) + "x") : "-";
             const std::string drafts = std::to_string(static_cast<long long>(std::llround(row.hits))) + " / " +
                                        std::to_string(static_cast<long long>(std::llround(row.proposed)));
-            const std::string accept = (row.proposed > 0.0) ? (fmt_fixed(row.accept_pct, 1) + "%") : "—";
+            const std::string accept = (row.proposed > 0.0) ? (fmt_fixed(row.accept_pct, 1) + "%") : "-";
             const std::string gmatch = std::to_string(row.min_match) + "/" + std::to_string(row.match_total);
             std::cout << "| " << scenario_labels[sc]
                       << " | " << row.prompt_tokens << " / " << row.cached_tokens << " / " << row.new_tokens

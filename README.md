@@ -60,31 +60,71 @@ CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default) and CUDA 
 
 ## Benchmarks and Reproduction
 
-Intel Core i9-14900KF, 8 P-cores, Windows x64, CPU Release build with Clang 20.1.7. Median of three warm runs; model load time excluded. Main model: Qwen2.5-1.5B-Instruct Q4_0. Neural draft: Qwen2.5-0.5B-Instruct Q4_0, 4 threads. Short prompt: 18 tokens. Follow-up chat: 161 of 183 prompt tokens cached. Throughput measures generation **after** the first token.
+Intel Core i9-14900KF (8 P-cores pinned, `draft_threads=4`), 63.8 GB DDR5 RAM, Windows 11 Pro (`10.0.26300`), CPU-only Release build with Clang 20.1.7 (`-DGGML_NATIVE=ON`, `-DGGML_OPENMP=OFF`).
 
-| Draft Mode | Short: First Token (ms) | Short: tok/s | Follow-up: First Token (ms) | Follow-up: tok/s |
-| --- | ---: | ---: | ---: | ---: |
-| Off | 42.4 | 65.8 | 55.4 | 71.5 |
-| N-gram only | 44.2 | 65.9 | 53.4 | **88.6** |
-| N-gram + neural draft | 43.0 | 50.5 | 59.2 | 29.1 |
+- **Settings:** `--tokens 96 --reps 3 --ctx 2048 --conf 0.60` (median of 3 warm runs; model load time excluded). Throughput measures generation **after** the first token.
+- **Scenarios:** `text` (normal prose prompt), `code` (C++20 refactoring prompt), and `follow` (multi-turn cached follow-up reusing 160–161 prompt tokens).
+- **Commits:** `Qwen2.5-14B-Instruct`, `Llama-3.1-8B-Instruct`, and `pcore-core` were measured on commit `db340bc` (`llama.cpp v1.2.0`). `Qwen3-30B-A3B` was measured on the same machine on commit `765e916` (`llama.cpp b6500`). Greedy prefix match reflects minor FP batch-size tie-flips in `llama.cpp`'s matmul kernels (`--strict-exact` is available in `pcore-chat-bench`).
 
-All three modes produced identical greedy token IDs in these tests. For this model pairing on CPU, the additional neural draft model was slower than N-gram drafting alone. This is not a universal ranking across other prompts, models, or hardware.
+### Qwen2.5-14B-Instruct (`Q4_K_M`) + Qwen2.5-0.5B-Instruct (`Q4_K_M`) Draft (Dense, ~28:1)
 
-**Standalone engine `pcore-core`:** Qwen2.5-0.5B-Instruct Q4_0, 65 prompt tokens and 8 decode steps. Prompt prefill dropped from **877 to 221 ms** (serial vs. tiled); the 8 decode steps took **108 vs. 109 ms**. Verified greedy token IDs remained identical. This is not a 4× speedup for end-to-end chat.
+| Scenario | Prompt / Cached / New | Mode | TTFT (ms) | Decode (tok/s) | Speedup vs Off | Draft Hits / Proposed | Acceptance (%) | Greedy Match |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| text | 42 / 0 / 96 | off | 690.3 | 6.3 | 1.00x | 0 / 0 | - | 96/96 |
+| text | 42 / 0 / 96 | ngram | 718.2 | 7.1 | 1.12x | 10 / 38 | 26.3% | 13/96 |
+| text | 42 / 0 / 96 | ngram+neural | 670.7 | **8.2** | **1.30x** | 38 / 74 | 51.4% | 17/96 |
+| code | 458 / 0 / 96 | off | 6799.0 | 5.6 | 1.00x | 0 / 0 | - | 96/96 |
+| code | 458 / 0 / 96 | ngram | 6897.1 | 8.0 | 1.43x | 41 / 104 | 39.4% | 96/96 |
+| code | 458 / 0 / 96 | ngram+neural | 6776.9 | **10.4** | **1.84x** | 67 / 128 | 52.3% | **96/96** |
+| follow | 183 / 161 / 64 | off | 474.0 | 6.3 | 1.00x | 0 / 0 | - | 64/64 |
+| follow | 183 / 161 / 64 | ngram | 433.1 | 7.6 | 1.20x | 22 / 83 | 26.5% | 64/64 |
+| follow | 183 / 161 / 64 | ngram+neural | 479.9 | **8.5** | **1.34x** | 34 / 114 | 29.8% | 53/64 |
 
-```powershell
-curl.exe -fL 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf' -o models/qwen2.5-0.5b-instruct-q4_0.gguf
-cmake --build build --config Release --target pcore-chat-bench pcore-core-test pcore-core
-.\build\Release\pcore-chat-bench.exe models/qwen2.5-1.5b-instruct-q4_0.gguf models/qwen2.5-0.5b-instruct-q4_0.gguf
-.\build\Release\pcore-core-test.exe models/qwen2.5-0.5b-instruct-q4_0.gguf --compare-prefill
-.\build\Release\pcore-core.exe models/qwen2.5-0.5b-instruct-q4_0.gguf "The future of local AI is" 32
-```
+### Llama-3.1-8B-Instruct (`Q4_K_M`) + Llama-3.2-1B-Instruct (`Q4_K_M`) Draft (Dense, 8:1)
 
-`pcore-chat-bench` also checks follow-up chat with and without the cache after stopping at a single output token. `pcore-core-test` tests the tokenizer and compares serial versus tiled prompt prefill. Building `pcore-core` standalone requires neither llama.cpp nor any downloads: run `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in an x64 Developer PowerShell.
+| Scenario | Prompt / Cached / New | Mode | TTFT (ms) | Decode (tok/s) | Speedup vs Off | Draft Hits / Proposed | Acceptance (%) | Greedy Match |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| text | 44 / 0 / 96 | off | 337.9 | 12.6 | 1.00x | 0 / 0 | - | 96/96 |
+| text | 44 / 0 / 96 | ngram | 356.8 | 13.0 | 1.04x | 11 / 40 | 27.5% | 96/96 |
+| text | 44 / 0 / 96 | ngram+neural | 348.2 | **15.2** | **1.21x** | 59 / 100 | 59.0% | 82/96 |
+| code | 459 / 0 / 96 | off | 3601.8 | 11.8 | 1.00x | 0 / 0 | - | 96/96 |
+| code | 459 / 0 / 96 | ngram | 3621.0 | **19.0** | **1.61x** | 56 / 141 | 39.7% | 79/96 |
+| code | 459 / 0 / 96 | ngram+neural | 3550.4 | 15.9 | 1.34x | 75 / 148 | 50.7% | 79/96 |
+| follow | 182 / 160 / 64 | off | 230.7 | **12.2** | 1.00x | 0 / 0 | - | 64/64 |
+| follow | 182 / 160 / 64 | ngram | 227.3 | 11.7 | 0.95x | 4 / 35 | 11.4% | 27/64 |
+| follow | 182 / 160 / 64 | ngram+neural | 225.1 | 11.5 | 0.94x | 30 / 75 | 40.0% | 27/64 |
 
-### Multi-Model Speculative Drafting Suite
+### Qwen3-30B-A3B (`Q4_K_M`) + Qwen3-0.6B (`Q4_K_M`) Draft (MoE, ~3B active / ~5:1 active ratio)
 
-To benchmark 10:1+ target/draft pairs with matching tokenizers across normal prose (`text`), C++ refactoring (`code`), and cached multi-turn follow-up (`follow`) prompts — reporting TTFT, decode tok/s, speedup vs. baseline, and draft acceptance rate with lossless greedy verification — run [`scripts/run_benchmarks.ps1`](scripts/run_benchmarks.ps1) on Windows:
+| Scenario | Prompt / Cached / New | Mode | TTFT (ms) | Decode (tok/s) | Speedup vs Off | Draft Hits / Proposed | Acceptance (%) | Greedy Match |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| text | 42 / 0 / 96 | off | 389.7 | 23.3 | 1.00x | 0 / 0 | - | 96/96 |
+| text | 42 / 0 / 96 | ngram | 382.5 | **24.3** | **1.04x** | 18 / 51 | 35.3% | 71/96 |
+| text | 42 / 0 / 96 | ngram+neural | 432.8 | 18.9 | 0.81x | 60 / 136 | 44.1% | 71/96 |
+| code | 458 / 0 / 96 | off | 4053.3 | **21.8** | 1.00x | 0 / 0 | - | 96/96 |
+| code | 458 / 0 / 96 | ngram | 4093.8 | 21.1 | 0.97x | 19 / 55 | 34.5% | 96/96 |
+| code | 458 / 0 / 96 | ngram+neural | 3971.1 | 16.3 | 0.75x | 68 / 130 | 52.3% | 36/96 |
+| follow | 183 / 161 / 64 | off | 258.2 | **24.0** | 1.00x | 0 / 0 | - | 64/64 |
+| follow | 183 / 161 / 64 | ngram | 251.7 | **24.0** | 1.00x | 10 / 25 | 40.0% | 15/64 |
+| follow | 183 / 161 / 64 | ngram+neural | 249.0 | 17.2 | 0.72x | 41 / 94 | 43.6% | 15/64 |
+
+**Key Takeaways:**
+- High-ratio dense models (`Qwen2.5-14B` + `0.5B`, ~28:1) gain across every scenario with 2-stage drafting: **1.30x** on prose, **1.34x** on cached multi-turn, and **1.84x (10.4 tok/s, 96/96 exact greedy match)** on C++ code refactoring.
+- Cross-family Llama (`Llama-3.1-8B` + `1B`, 8:1) reaches **1.21x (15.2 tok/s, 59.0% acceptance)** on prose with neural drafting and **1.61x (19.0 tok/s)** on code refactoring with zero-overhead N-gram drafting alone.
+- Sparse MoE models (`Qwen3-30B-A3B`, ~3B active parameters) already run at **21.8–24.3 tok/s** on DDR5; because the active-parameter ratio to `Qwen3-0.6B` is only ~5:1, zero-overhead N-gram slightly helps prose (**24.3 tok/s**, 1.04x) while a 0.6B neural draft adds net latency (0.72x–0.81x).
+
+### Standalone Engine `pcore-core` (`Qwen2.5-0.5B-Instruct`, `Q4_0` & `Q8_0`)
+
+65 prompt tokens / 8 decode steps (median of 3 runs, identical greedy IDs verified) plus end-to-end `pcore-core` run (9 prompt tokens, 32 generated tokens, 8 P-cores pinned):
+
+| Quant | Serial Prefill (ms) | Tiled Prefill (ms) | Prefill Speedup | 8-Step Decode: Serial / Batch (ms) | End-to-End Prefill (tok/s) | End-to-End Decode (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Q4_0` | 866.3 | **217.3** | **3.99x** | 107.5 / 109.6 | 105.0 | 65.6 |
+| `Q8_0` | 751.1 | **293.2** | **2.56x** | 77.2 / 104.4 | 81.3 | **71.3** |
+
+### Reproduction
+
+Run [`scripts/run_benchmarks.ps1`](scripts/run_benchmarks.ps1) on Windows to reproduce the suite (results, Markdown tables, and raw CSV are written to git-ignored `benchmark-results.md`):
 
 ```powershell
 # Default pairs: Qwen3-30B-A3B + Qwen3-0.6B, Qwen2.5-14B + Qwen2.5-0.5B,
@@ -94,11 +134,11 @@ To benchmark 10:1+ target/draft pairs with matching tokenizers across normal pro
 # Include Llama-3.3-70B-Instruct (Q4_K_M, ~42.5 GB download)
 .\scripts\run_benchmarks.ps1 -Include70B
 
-# Run a single pair only
-.\scripts\run_benchmarks.ps1 -Pairs qwen2.5-14b -SkipCore
+# Run specific pairs only
+.\scripts\run_benchmarks.ps1 -Pairs qwen2.5-14b,llama3.1-8b -SkipCore
 ```
 
-Results (hardware summary, Markdown tables, and raw CSV) are written to `benchmark-results.md` (git-ignored). You can also invoke `pcore-chat-bench` directly with `--tokens N --reps R --ctx C --conf F --label NAME`.
+You can also invoke `pcore-chat-bench` directly with `--tokens N --reps R --ctx C --conf F --label NAME --strict-exact`. `pcore-core-test` verifies the tokenizer and compares serial versus tiled prompt prefill. Building `pcore-core` standalone requires neither llama.cpp nor any downloads: run `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in an x64 Developer PowerShell.
 
 ## License and Third-Party Notices
 

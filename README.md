@@ -1,26 +1,65 @@
-# pcore-infer — Local GGUF LLM Chat & Standalone CPU Inference Engine
+# pcore-infer — Fast Local GGUF LLM Chat (Hybrid GPU/CPU, Speculative Drafting, Jinja2) & Standalone Engine
 
-Local LLM chat for GGUF models in C++20. **`pcore-infer`** provides a browser chat UI, a CLI, and a streaming API built on top of llama.cpp. **`pcore-core`** is a separate, zero-dependency CPU inference engine with its own GGUF loader, tokenizer, and transformer implementation. The browser chat does **not** use `pcore-core`.
+[![Latest Release](https://img.shields.io/github/v/release/Burimuri/pcore-infer?label=release)](https://github.com/Burimuri/pcore-infer/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
+![Backends](https://img.shields.io/badge/backends-Vulkan%20%7C%20CUDA%20%7C%20Metal%20%7C%20AVX2%20%7C%20AVX--512%20%7C%20NEON-informational)
 
-## Download Prebuilt CPU Binaries
+Local LLM chat for GGUF models in C++20. **`pcore-infer`** provides a browser chat UI, a CLI, and an OpenAI-style streaming API built on top of `llama.cpp` + `llama-common`. **`pcore-core`** is a separate, zero-dependency CPU inference engine with its own GGUF loader, tokenizer, and transformer implementation. The browser chat does **not** use `pcore-core`.
 
-Go to [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) and download the **archive for your operating system** (not "Source code"). Each archive includes `pcore-infer`, `pcore-core`, this README, and third-party license notices — no model weights are included. On Windows, choose `pcore-infer-windows-x64.zip` (CPU AVX2/FMA) or **`pcore-infer-windows-x64-vulkan.zip`** (GPU/iGPU hybrid acceleration via Vulkan), extract the ZIP, and run `.\pcore-infer.exe` inside the extracted folder. SHA-256 checksums are attached to each release (`SHA256SUMS.txt`).
+## Highlights (`v3.7.0`)
 
-## Quick Start: Windows (CPU)
+- **Dynamic Compute Modes (`Hybrid` / `GPU Only` / `CPU Only`):** Live switching anytime in the browser header or via `--mode hybrid|gpu|cpu` (`--cpu-only` alias), dynamic VRAM budgeting with 1,200 MB OS reserve, size-agnostic MoE expert CPU offloading (including 16 GB+ GPUs), `shared_kv_layers` split protection, and a small full-GPU N-gram fast path (`<= 4.2 GB`).
+- **Speed / Quality Presets (`Fast` / `Balanced` / `Max Quality`):** Switchable mid-chat next to the input box without reloading the model — controls native Jinja2 `enable_thinking`, drafting confidence, and `max_tokens`.
+- **Universal Jinja2 Chat Templates (`llama-common`):** Exact embedded template formatting for **every** GGUF model (Gemma 4, Gemma 3/3n, Qwen3 / 3.5 / 3.6 / 3.8 / Coder, GLM-4.7, gpt-oss, LFM2.5, SmolLM3, DeepSeek-R1, Mistral / Devstral / Magistral, Inkling, Llama 3.x, Phi-4, and custom local files), duplicate-BOS/EOS safety, dynamic `additional_stops`, and model-agnostic collapsible reasoning blocks.
+- **Persistent Saved Chats Sidebar:** Collapsible `Saved Chats` panel stored on disk (`chats.json`) and in `localStorage`. Each chat shows green/blue badges for which AI started it and any other AIs used later — reopen and continue any chat seamlessly with the same or a different model.
+- **2-Stage Speculative Drafting & KV Efficiency:** Persistent 16-token prompt-lookup N-gram + confidence-tuned neural draft (`--draft-mode auto|ngram|neural|off`), Flash Attention, `Q8_0`/`Q4_0` KV-cache (`--kv-q4`), endless KV context shifting, P-core pinning, and Linux NUMA node reporting.
+- **47 1-Click Model Presets + OpenAI-Style API:** Resumable downloads, automatic `models/*.gguf` detection, 1-click deletion, offline Markdown rendering with Copy buttons, Stop cancellation, SSE streaming (`pcore_stats`), and CORS.
+- **Cross-Platform + Docker:** Windows Vulkan GPU, Windows/Linux CPU (`AVX2/FMA/F16C`, optional `AVX-512`), optional CUDA, macOS Apple Silicon (`Metal` + `ARM NEON`), Vulkan comparison benchmarks (`-Vulkan`), and a lean multi-stage `Dockerfile`.
+- **Standalone `pcore-core` Engine:** Zero-dependency C++20 engine with `AVX2`/`AVX-512`/`NEON` kernels for `Q4_0` & `Q8_0`, hardware FP16 (`F16C`/`__fp16`), `RopeCache`, tiled prompt prefill, and spin-wait `ThreadPool`.
 
-Prerequisites: x64 PC, C++20 compiler (e.g. Visual Studio 2022 with "Desktop development with C++"), CMake, Git, and a compatible GGUF model. The standalone engine compiles with AVX2/FMA/F16C on x86. An internet connection is required on the first CMake configure unless the [dependencies](third_party/README.md) are already staged locally.
+## Download Prebuilt Binaries
+
+Go to [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) and download the **archive for your operating system** (not "Source code"). Each archive includes `pcore-infer`, `pcore-core`, this README, and third-party license notices — no model weights are included. SHA-256 checksums are attached to each release (`SHA256SUMS.txt`).
+
+- **Windows x64 (Vulkan GPU/iGPU — recommended):** `pcore-infer-windows-x64-vulkan.zip` — supports live `Hybrid`, `GPU Only`, and `CPU Only` modes on NVIDIA, AMD, and Intel GPUs without installing CUDA.
+- **Windows x64 (CPU-only):** `pcore-infer-windows-x64.zip` (`AVX2/FMA/F16C`).
+- **Linux x64 (CPU-only):** `pcore-infer-linux-x64.tar.gz` (`AVX2/FMA/F16C`).
+
+Extract the archive and run `.\pcore-infer.exe` (Windows) or `./pcore-infer` (Linux).
+
+## Quick Start: Windows (CPU & Vulkan GPU)
+
+Prerequisites: x64 PC, C++20 compiler (e.g. Visual Studio 2022 with "Desktop development with C++"), CMake, Git, and a compatible GGUF model. For Vulkan GPU acceleration, install the LunarG Vulkan SDK (`VULKAN_SDK`). An internet connection is required on the first CMake configure unless the [dependencies](third_party/README.md) are already staged locally.
 
 In PowerShell inside the cloned repository directory:
 
 ```powershell
+# CPU build (AVX2/FMA/F16C)
 cmake -S . -B build -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF
 cmake --build build --config Release --target pcore-infer
+
+# Optional: Vulkan GPU hybrid build (requires LunarG Vulkan SDK)
+cmake -S . -B build-vulkan -DPCORE_ENABLE_VULKAN=ON -DPCORE_ENABLE_CUDA=OFF
+cmake --build build-vulkan --config Release --target pcore-infer
+
+# Download a sample model and start the web UI
 New-Item -ItemType Directory -Force models | Out-Null
 curl.exe -fL 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_0.gguf' -o models/qwen2.5-1.5b-instruct-q4_0.gguf
-.\build\Release\pcore-infer.exe --cpu-only -m models/qwen2.5-1.5b-instruct-q4_0.gguf
+.\build\Release\pcore-infer.exe --mode cpu -m models/qwen2.5-1.5b-instruct-q4_0.gguf
 ```
 
 The server listens on `127.0.0.1:8080`. Open `http://localhost:8080` in your browser. The paths above apply to multi-config generators such as Visual Studio; with single-config generators like Ninja (`-DCMAKE_BUILD_TYPE=Release`), binaries are placed directly in `build/`. Models and local builds are **not** included in this repository. The example model download is approximately 1 GB; model licenses are listed on the respective [model page](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF).
+
+### CMake Build Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `PCORE_ENABLE_VULKAN` | `ON` *(Linux/Windows)*, `OFF` *(macOS)* | Enable Vulkan dGPU/iGPU backend |
+| `PCORE_ENABLE_METAL` | `ON` *(macOS)*, `OFF` *(other)* | Enable Apple Metal GPU backend with embedded shaders |
+| `PCORE_ENABLE_CUDA` | `OFF` | Enable NVIDIA CUDA backend |
+| `PCORE_ENABLE_AVX512` | `OFF` | Enable `GGML_AVX512` and AVX-512 kernels in `pcore-core` (x86_64) |
+| `GGML_NATIVE` | `ON` | Tune `llama.cpp` for the build machine CPU |
 
 ## Quick Start: macOS (Apple Silicon M1–M5, Metal)
 

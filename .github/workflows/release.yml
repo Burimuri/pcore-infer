@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Neue Release-Version (z. B. v3.0.0)'
+        description: 'New release version (e.g. v3.0.0)'
         required: true
         type: string
 
@@ -39,7 +39,7 @@ jobs:
           -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF -DGGML_NATIVE=OFF
           -DGGML_OPENMP=OFF -DHTTPLIB_USE_OPENSSL_IF_AVAILABLE=OFF
           -DHTTPLIB_USE_ZLIB_IF_AVAILABLE=OFF -DHTTPLIB_USE_BROTLI_IF_AVAILABLE=OFF
-          -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
       - name: Build executables
         run: cmake --build build --config Release --target pcore-infer pcore-core --parallel 3
       - name: Stage programs and license notices
@@ -59,12 +59,18 @@ jobs:
       - name: Check that the packaged programs start
         shell: bash
         run: |
+          set -eu
           cd package
-          python3 - <<'PY'
-          import os, subprocess
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            PY=python
+          else
+            PY=python3
+          fi
+          "$PY" - <<'PY'
+          import subprocess
           from pathlib import Path
           for name, args, expected in [('pcore-infer', ['--cpu-only', '--cli'], '-m <model.gguf>'), ('pcore-core', [], 'Usage:')]:
-              exe = Path(name + ('.exe' if os.name == 'nt' else '')).resolve()
+              exe = (Path(name + '.exe') if Path(name + '.exe').exists() else Path(name)).resolve()
               run = subprocess.run([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
               if run.returncode != 1 or expected.encode() not in run.stdout:
                   raise SystemExit(f'{name}: exit {run.returncode}: {run.stdout!r}')
@@ -102,5 +108,5 @@ jobs:
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "pcore-infer $RELEASE_TAG – CPU Edition" \
-            --notes 'Lokaler GGUF-Chat und separate CPU-Engine. Passendes Archiv herunterladen und entpacken; kein Compiler erforderlich. Windows/Linux: x64 mit AVX2/FMA, macOS: Apple Silicon. Modelle separat herunterladen. Startanleitung und Lizenztexte liegen bei. Keine CUDA- oder Vulkan-Binaries.' \
+            --notes 'Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Windows/Linux: x64 with AVX2/FMA, macOS: Apple Silicon (arm64). Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries).' \
             *.zip *.tar.gz SHA256SUMS.txt

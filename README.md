@@ -1,15 +1,16 @@
-# pcore-infer
+# pcore-infer — Local GGUF LLM Chat & Standalone CPU Inference Engine
 
-Lokaler LLM-Chat für GGUF-Modelle in C++20. **`pcore-infer`** stellt einen Browser-Chat, eine CLI und eine Streaming-API auf Basis von llama.cpp bereit. **`pcore-core`** ist eine separate CPU-Inferenzengine mit eigenem GGUF-Lader, Tokenizer und Transformer. Der Browser-Chat verwendet **nicht** `pcore-core`.
+Local LLM chat for GGUF models in C++20. **`pcore-infer`** provides a browser chat UI, a CLI, and a streaming API built on top of llama.cpp. **`pcore-core`** is a separate, zero-dependency CPU inference engine with its own GGUF loader, tokenizer, and transformer implementation. The browser chat does **not** use `pcore-core`.
 
-## Fertige CPU-Version herunterladen
+## Download Prebuilt CPU Binaries
 
-Unter [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) das **Paket für das eigene Betriebssystem** wählen, nicht „Source code“. Das Archiv enthält `pcore-infer`, `pcore-core`, diese Anleitung und Lizenztexte, aber keine Modellgewichte. Unter Windows das ZIP entpacken und im entpackten Ordner die Modell- und Startschritte unten ausführen; statt `.\build\Release\pcore-infer.exe` einfach `.\pcore-infer.exe` verwenden. Die SHA-256-Prüfsummen stehen beim jeweiligen Release.
-## Schnellstart: Windows, CPU
+Go to [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) and download the **archive for your operating system** (not "Source code"). Each archive includes `pcore-infer`, `pcore-core`, this README, and third-party license notices — no model weights are included. On Windows, extract the ZIP and follow the model and launch steps below inside the extracted folder; run `.\pcore-infer.exe` instead of `.\build\Release\pcore-infer.exe`. SHA-256 checksums are attached to each release (`SHA256SUMS.txt`).
 
-Voraussetzungen: x64-PC, C++20-Compiler (z. B. Visual Studio 2022 mit „Desktopentwicklung mit C++“), CMake, Git und ein kompatibles GGUF-Modell. Die eigene Engine wird auf x86 mit AVX2/FMA gebaut. Für die erste CMake-Konfiguration wird Internet benötigt, sofern die [Abhängigkeiten](third_party/README.md) nicht lokal bereitliegen.
+## Quick Start: Windows (CPU)
 
-Im geklonten Projektordner in PowerShell:
+Prerequisites: x64 PC, C++20 compiler (e.g. Visual Studio 2022 with "Desktop development with C++"), CMake, Git, and a compatible GGUF model. The standalone engine compiles with AVX2/FMA on x86. An internet connection is required on the first CMake configure unless the [dependencies](third_party/README.md) are already staged locally.
+
+In PowerShell inside the cloned repository directory:
 
 ```powershell
 cmake -S . -B build -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF
@@ -19,57 +20,57 @@ curl.exe -fL 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/mai
 .\build\Release\pcore-infer.exe --cpu-only -m models/qwen2.5-1.5b-instruct-q4_0.gguf
 ```
 
-Der Server lauscht auf `127.0.0.1:8080`. Im Browser `http://localhost:8080` öffnen. Die Pfade oben gelten für einen Mehrkonfigurationsgenerator wie Visual Studio; bei Ninja mit `-DCMAKE_BUILD_TYPE=Release` liegen die Programme direkt in `build/`. Modelle und lokale Builds sind **nicht** Teil des Repositorys. Der Beispieldownload benötigt etwa 1 GB; Modelllizenzen stehen auf der jeweiligen [Modellseite](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF).
+The server listens on `127.0.0.1:8080`. Open `http://localhost:8080` in your browser. The paths above apply to multi-config generators such as Visual Studio; with single-config generators like Ninja (`-DCMAKE_BUILD_TYPE=Release`), binaries are placed directly in `build/`. Models and local builds are **not** included in this repository. The example model download is approximately 1 GB; model licenses are listed on the respective [model page](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF).
 
-### CLI und Streaming-API
+### CLI and Streaming API
 
 ```powershell
-.\build\Release\pcore-infer.exe --cpu-only -m models/qwen2.5-1.5b-instruct-q4_0.gguf -p "Nenne drei Planeten." -n 32
+.\build\Release\pcore-infer.exe --cpu-only -m models/qwen2.5-1.5b-instruct-q4_0.gguf -p "Name three planets." -n 32
 ```
 
-| Option | Bedeutung |
+| Option | Description |
 | --- | --- |
-| `-m`, `-md` | Hauptmodell bzw. optionales neuronales Draft-Modell mit passendem Tokenizer |
-| `-p`, `-n` | CLI-Prompt bzw. Obergrenze für neue Tokens |
-| `-c`, `--port` | Kontextgröße bzw. lokaler Serverport |
-| `--cpu-only` | Kein GPU-Offload |
-| `--no-draft` | Alle Draft-Vorschläge deaktivieren; ohne diese Option und ohne `-md` ist nur N-Gram-Drafting aktiv |
-| `--conf` | Mindestkonfidenz für neuronale Draft-Vorschläge (Standard: `0.60`) |
+| `-m`, `-md` | Main model and optional neural draft model with a matching tokenizer |
+| `-p`, `-n` | CLI prompt and maximum number of new tokens to generate |
+| `-c`, `--port` | Context size and local HTTP server port |
+| `--cpu-only` | Disable GPU offloading |
+| `--no-draft` | Disable all draft proposals; without this flag and without `-md`, only N-gram drafting is active |
+| `--conf` | Minimum confidence threshold for neural draft proposals (default: `0.60`) |
 
-`GET /v1/models` listet das lokale Modell als `local`. `POST /v1/chat/completions` liefert Server-Sent Events im OpenAI-Streamingformat. Beispiel bei laufendem Server (Bash):
+`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` returns Server-Sent Events in OpenAI streaming format. Example while the server is running (Bash):
 
 ```bash
 curl -N http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"local","messages":[{"role":"user","content":"Nenne drei Planeten."}],"stream":true}'
+  -d '{"model":"local","messages":[{"role":"user","content":"Name three planets."}],"stream":true}'
 ```
 
-Kein Anspruch auf vollständige OpenAI-API-Kompatibilität. Die Web-Presets laden Modelle über das Internet; mit einer lokalen GGUF-Datei ist für die Inferenz kein Modelldienst nötig.
+Full OpenAI API compatibility is not claimed. The web presets download models from the internet; with a local GGUF file, inference requires no external model service.
 
-## Aufbau
+## Architecture
 
-| Komponente | Aufgabe |
+| Component | Responsibility |
 | --- | --- |
-| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp-Anbindung, Greedy-Tokenwahl, Chat-Prefix-Cache und Prüfung der Draft-Vorschläge |
-| [`src/zero_draft.hpp`](src/zero_draft.hpp) | N-Gram-Vorschläge aus den letzten zwei bis vier Tokens |
-| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Hardwareprofil, Kontext- und Offload-Vorgaben |
-| [`src/web_server.hpp`](src/web_server.hpp) | Lokaler Browser-Chat, Modell-Presets und Streaming-Endpunkte |
-| [`src/core/`](src/core/) | Eigenständige CPU-Engine: GGUF, Byte-BPE, Threadpool, Rechenkerne, Transformer und blockweise Promptverarbeitung |
+| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp integration, greedy sampling, chat prefix cache, and draft verification |
+| [`src/zero_draft.hpp`](src/zero_draft.hpp) | N-gram draft proposals from the last two to four tokens |
+| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Hardware profile, context size, and GPU offload defaults |
+| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI, model presets, and streaming endpoints |
+| [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2 kernels, transformer, and tiled prompt prefill |
 
-CMake unterstützt zusätzlich Vulkan (`PCORE_ENABLE_VULKAN`, standardmäßig an) und CUDA (`PCORE_ENABLE_CUDA`, standardmäßig aus). Dafür sind passende SDKs und Treiber nötig. Die folgenden Tests und Messungen betreffen **nur Windows x64 und CPU**, nicht GPU-Leistung oder andere Betriebssysteme.
+CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default) and CUDA (`PCORE_ENABLE_CUDA`, disabled by default), which require the corresponding SDKs and drivers. The tests and benchmarks below cover **Windows x64 CPU only**, not GPU performance or other operating systems.
 
-## Messwerte und Reproduktion
+## Benchmarks and Reproduction
 
-Intel Core i9-14900KF, acht P-Kerne, Windows x64, CPU-Release-Build mit Clang 20.1.7. Median aus drei warmen Läufen; Modellladezeit nicht enthalten. Hauptmodell: Qwen2.5-1.5B-Instruct Q4_0. Neuronaler Draft: Qwen2.5-0.5B-Instruct Q4_0, vier Threads. Der kurze Prompt hatte 18 Tokens; beim Folgechat waren 161 von 183 Prompt-Tokens im Cache. Durchsatz zählt die Ausgabe **nach** dem ersten Token.
+Intel Core i9-14900KF, 8 P-cores, Windows x64, CPU Release build with Clang 20.1.7. Median of three warm runs; model load time excluded. Main model: Qwen2.5-1.5B-Instruct Q4_0. Neural draft: Qwen2.5-0.5B-Instruct Q4_0, 4 threads. Short prompt: 18 tokens. Follow-up chat: 161 of 183 prompt tokens cached. Throughput measures generation **after** the first token.
 
-| Draft-Modus | Kurz: erstes Token (ms) | Kurz: Tokens/s | Folgechat: erstes Token (ms) | Folgechat: Tokens/s |
+| Draft Mode | Short: First Token (ms) | Short: tok/s | Follow-up: First Token (ms) | Follow-up: tok/s |
 | --- | ---: | ---: | ---: | ---: |
-| Aus | 42,4 | 65,8 | 55,4 | 71,5 |
-| Nur N-Gram | 44,2 | 65,9 | 53,4 | **88,6** |
-| N-Gram + neuronaler Draft | 43,0 | 50,5 | 59,2 | 29,1 |
+| Off | 42.4 | 65.8 | 55.4 | 71.5 |
+| N-gram only | 44.2 | 65.9 | 53.4 | **88.6** |
+| N-gram + neural draft | 43.0 | 50.5 | 59.2 | 29.1 |
 
-Alle drei Modi erzeugten in diesen Tests dieselben Greedy-Token-IDs. Bei dieser Modellpaarung lohnte sich der zusätzliche neuronale Draft auf der CPU nicht. Das ist keine allgemeine Rangfolge für andere Prompts, Modelle oder Hardware.
+All three modes produced identical greedy token IDs in these tests. For this model pairing on CPU, the additional neural draft model was slower than N-gram drafting alone. This is not a universal ranking across other prompts, models, or hardware.
 
-**Separate Engine `pcore-core`:** Qwen2.5-0.5B-Instruct Q4_0, 65 Prompt-Tokens und acht Decode-Schritte. Die Promptverarbeitung sank von **877 auf 221 ms** (seriell gegenüber blockweise); die acht Decode-Schritte dauerten **108 bzw. 109 ms**. Die geprüften Greedy-Token-IDs blieben gleich. Das ist kein vierfacher Geschwindigkeitsgewinn für den gesamten Chat.
+**Standalone engine `pcore-core`:** Qwen2.5-0.5B-Instruct Q4_0, 65 prompt tokens and 8 decode steps. Prompt prefill dropped from **877 to 221 ms** (serial vs. tiled); the 8 decode steps took **108 vs. 109 ms**. Verified greedy token IDs remained identical. This is not a 4× speedup for end-to-end chat.
 
 ```powershell
 curl.exe -fL 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf' -o models/qwen2.5-0.5b-instruct-q4_0.gguf
@@ -79,8 +80,8 @@ cmake --build build --config Release --target pcore-chat-bench pcore-core-test p
 .\build\Release\pcore-core.exe models/qwen2.5-0.5b-instruct-q4_0.gguf "The future of local AI is" 32
 ```
 
-`pcore-chat-bench` prüft auch den Folgechat mit und ohne Cache nach einem Abbruch nach nur einem Ausgabetoken. `pcore-core-test` prüft den Tokenizer und vergleicht serielle und blockweise Promptverarbeitung. Der Standalone-Build von `pcore-core` benötigt weder llama.cpp noch einen Download: `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in einer x64 Developer PowerShell.
+`pcore-chat-bench` also checks follow-up chat with and without the cache after stopping at a single output token. `pcore-core-test` tests the tokenizer and compares serial versus tiled prompt prefill. Building `pcore-core` standalone requires neither llama.cpp nor any downloads: run `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in an x64 Developer PowerShell.
 
-## Lizenz und Drittanbieter
+## License and Third-Party Notices
 
-Der eigene Projektcode steht unter der [MIT-Lizenz](LICENSE). Der Chat nutzt [llama.cpp](https://github.com/ggml-org/llama.cpp) und [cpp-httplib](https://github.com/yhirose/cpp-httplib); Versionen und Offline-Build sind unter [third_party](third_party/README.md) dokumentiert. Abhängigkeiten und Modellgewichte unterliegen ihren eigenen Lizenzen.
+First-party project code is licensed under the [MIT License](LICENSE). The chat binary uses [llama.cpp](https://github.com/ggml-org/llama.cpp) and [cpp-httplib](https://github.com/yhirose/cpp-httplib); pinned versions and offline build instructions are documented in [third_party/README.md](third_party/README.md). Dependencies and model weights are governed by their respective licenses.

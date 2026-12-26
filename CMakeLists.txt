@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
+set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
 project(pcore_infer LANGUAGES CXX)
-
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 FetchContent_Declare(
@@ -34,14 +32,18 @@ else()
     FetchContent_MakeAvailable(llama_cpp)
 endif()
 
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 if(MSVC)
-    add_compile_options(/O2 /fp:fast /W3)
+    add_compile_options(/O2 /fp:fast /W3 /utf-8)
 else()
     add_compile_options(-O3 -ffast-math -Wall -Wextra)
 endif()
 
 # 1. Endnutzer-Produkt (Web-UI, OpenAI-API, Hybrid-Orchestrierung)
 add_executable(pcore-infer src/main.cpp)
+target_compile_features(pcore-infer PRIVATE cxx_std_20)
 target_include_directories(pcore-infer PRIVATE src)
 target_link_libraries(pcore-infer PRIVATE llama httplib::httplib)
 
@@ -51,12 +53,14 @@ endif()
 
 # Real-model comparison; kept out of the default end-user build.
 add_executable(pcore-chat-bench EXCLUDE_FROM_ALL src/bench_chat.cpp)
+target_compile_features(pcore-chat-bench PRIVATE cxx_std_20)
 target_link_libraries(pcore-chat-bench PRIVATE llama)
 
 # 2. 100% eigene Zero-Dependency Engine (pcore-core)
 add_executable(pcore-core src/core/main_core.cpp)
 add_executable(pcore-core-test EXCLUDE_FROM_ALL src/test_core.cpp)
 foreach(target pcore-core pcore-core-test)
+    target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE src)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
         if(MSVC)

@@ -759,7 +759,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.6 — Local AI</title>
+<title>pcore-infer v3.7 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -868,7 +868,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
     <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
-    <strong>&#9889; pcore-infer v3.6</strong>
+    <strong>&#9889; pcore-infer v3.7</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
@@ -1686,12 +1686,14 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.6\""
+            os << "{\"version\":\"3.7\""
                << ",\"p_cores\":" << hw.p_cores
+               << ",\"numa_nodes\":" << hw.numa_nodes
                << ",\"ram_mb\":" << hw.total_ram_mb
                << ",\"loaded\":" << (engine.is_loaded() ? "true" : "false")
                << ",\"kv_q4\":" << (engine.is_kv_q4() ? "true" : "false")
                << ",\"has_neural_draft\":" << (engine.has_neural_draft() ? "true" : "false")
+               << ",\"skip_neural_draft\":" << (hw.skip_neural_draft ? "true" : "false")
                << ",\"neural_auto_paused\":" << (engine.neural_auto_paused() ? "true" : "false")
                << ",\"supports_thinking_toggle\":" << (engine.supports_thinking_toggle() ? "true" : "false")
                << ",\"think_start\":\"" << json_escape(engine.think_start_tag()) << "\""
@@ -2285,7 +2287,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.6 ready!\n";
+    std::cout << "  pcore-infer v3.7 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

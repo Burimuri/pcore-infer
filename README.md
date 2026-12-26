@@ -54,10 +54,14 @@ cmake --build build --target pcore-infer pcore-core -j
 
 #### Compute Modes
 
-- **`hybrid` (default):** Dynamically queries free VRAM via ggml's backend device API (`VK_EXT_memory_budget` on Vulkan, `cudaMemGetInfo` on CUDA), reserves **1,200 MB** for the OS/driver to avoid spilling into slow shared GPU memory, places the draft model and KV-cache on the GPU first, and calculates `n_gpu_layers` for the main model from the remaining budget. On 4–12 GB GPUs, MoE expert tensors (`blk\..*\.ffn_.*_exps\.weight`) are kept on pinned P-Cores automatically.
+- **`hybrid` (default):** Dynamically queries free VRAM via ggml's backend device API (`VK_EXT_memory_budget` on Vulkan, `cudaMemGetInfo` on CUDA) and reserves **1,200 MB** for the OS/driver to avoid spilling into slow shared GPU memory.
+  - **Small/medium models (`<= ~4B` Q4 that fit in free VRAM):** Full GPU offload (`ngl = 999`) with lightweight N-gram drafting (skips loading an extra draft model unless `--draft-mode neural` is set explicitly).
+  - **MoE models larger than free VRAM (any GPU size):** Keeps Attention, Router, Shared Experts, KV-cache, and `output.weight` on the GPU and offloads only the large expert tensors (`blk\..*\.ffn_.*_exps\.weight`) to pinned P-Cores.
+  - **Large dense models:** Places maximum layers + KV-cache on the GPU (without tearing `shared_kv_layers` groups such as Gemma 4) with the remainder on pinned P-Cores + 2-stage speculative drafting.
 - **`gpu`:** Full offload of main and draft models (`ngl = 999`) with CPU MoE overrides disabled, keeping Flash Attention, `Q8_0`/`Q4_0` KV-cache, and 2-stage speculative drafting active. Prints a clear warning instead of silently failing if free VRAM is smaller than the estimated requirement.
 - **`cpu`:** `ngl_main = 0`, `ngl_draft = 0` on pinned P-Cores with 2-stage drafting.
 - **macOS (Apple Silicon):** Keeps Unified Memory Metal full offload (`ngl = 999`, no `mlock`, `hw.perflevel0.physicalcpu`).
+- **Linux Multi-Socket:** Uses `GGML_NUMA_STRATEGY_DISTRIBUTE` and displays detected NUMA node counts in the startup log and header badge.
 
 #### Speed / Quality Presets
 
@@ -83,13 +87,13 @@ Full OpenAI API compatibility is not claimed. The web presets download models fr
 | Component | Responsibility |
 | --- | --- |
 | [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp + `llama-common` Jinja2 chat templates (`enable_thinking`, dynamic thinking/stop tags), dynamic offload execution, `QualityPreset`, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
-| [`src/offload_plan.hpp`](src/offload_plan.hpp) | Pure VRAM budget planner (1,200 MB reserve, draft+KV-first allocation, MoE CPU override heuristic, GPU-only warnings) |
+| [`src/offload_plan.hpp`](src/offload_plan.hpp) | Pure VRAM budget planner (1,200 MB reserve, small full-GPU N-gram fast path, shared-KV protection, size-agnostic MoE CPU override heuristic, GPU-only warnings) |
 | [`src/zero_draft.hpp`](src/zero_draft.hpp) | Direct prompt-suffix lookup (4-/3-gram verbatim spans) with hash-map N-gram fallback |
-| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Runtime ggml GPU/VRAM probing, GGUF layout inspection, `ComputeMode` detection, context size, and hardware summary |
-| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (compute & quality switches, Markdown, `<think>`, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
+| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Runtime ggml GPU/VRAM probing, GGUF layout + `shared_kv_layers` inspection, Linux NUMA node count, `ComputeMode` detection, context size, and hardware summary |
+| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (compute & quality switches, saved chats sidebar, Markdown, model-agnostic reasoning folding, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
 | [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2/NEON kernels, transformer, and tiled prompt prefill |
 
-CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default) and CUDA (`PCORE_ENABLE_CUDA`, disabled by default), which require the corresponding SDKs and drivers. The tests and benchmarks below cover **Windows x64 CPU only**, not GPU performance or other operating systems.
+CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default), CUDA (`PCORE_ENABLE_CUDA`, disabled by default), and AVX-512 (`PCORE_ENABLE_AVX512`, disabled by default for full AVX2 compatibility), which require the corresponding SDKs, drivers, or CPU instruction sets. The tests and benchmarks below cover **Windows x64 CPU only**, not GPU performance or other operating systems.
 
 ## Benchmarks and Reproduction
 

@@ -69,6 +69,7 @@ struct HardwareProfile {
     int p_cores = 4;
     int total_cores = 4;
     int draft_threads = 4;
+    int numa_nodes = 1;
     uint64_t total_ram_mb = 16384;
     uint64_t avail_ram_mb = 8192;
     bool has_gpu_backend = false;
@@ -77,6 +78,7 @@ struct HardwareProfile {
     int recommended_ngl_draft = 0;
     int recommended_ctx = 4096;
     bool use_moe_cpu_override = false;
+    bool skip_neural_draft = false;
     std::string summary;
 
     ComputeMode requested_mode = ComputeMode::HYBRID_AUTO;
@@ -168,25 +170,50 @@ public:
         }
     }
 
+    static int detect_numa_nodes() {
+#if defined(__linux__)
+        std::error_code ec;
+        const std::filesystem::path root("/sys/devices/system/node");
+        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+            return 1;
+        }
+        int count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (ec) break;
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("node", 0) == 0 && name.size() > 4 &&
+                std::isdigit(static_cast<unsigned char>(name[4]))) {
+                count++;
+            }
+        }
+        return (count > 0) ? count : 1;
+#else
+        return 1;
+#endif
+    }
+
     static std::string make_summary(const HardwareProfile& p) {
+        const std::string numa = (p.numa_nodes > 1)
+            ? (" | " + std::to_string(p.numa_nodes) + " NUMA")
+            : "";
         if (p.compute_mode == ComputeMode::CPU_ONLY) {
-            return "CPU-Only: " + std::to_string(p.p_cores) + " P-Cores";
+            return "CPU-Only: " + std::to_string(p.p_cores) + " P-Cores" + numa;
         }
 #if defined(__APPLE__)
         return "Apple Silicon: Metal GPU (Unified Memory) + " + std::to_string(p.p_cores) + " P-Cores";
 #else
         const std::string backend = p.gpu_backend.empty() ? "GPU" : p.gpu_backend;
         if (p.compute_mode == ComputeMode::GPU_ONLY) {
-            return "GPU-Only: " + backend + " GPU";
+            return "GPU-Only: " + backend + " GPU" + numa;
         }
-        return "Hybrid: " + backend + " GPU + " + std::to_string(p.p_cores) + " P-Cores";
+        return "Hybrid: " + backend + " GPU + " + std::to_string(p.p_cores) + " P-Cores" + numa;
 #endif
     }
 
     static HardwareProfile detect(ComputeMode mode = ComputeMode::HYBRID_AUTO) {
         HardwareProfile p;
 
-        // 1. Detect P-Cores
+        // 1. Detect P-Cores & NUMA nodes
         auto cores = CpuTopology::detect();
         int p_cnt = 0;
         for (const auto& c : cores) {
@@ -195,6 +222,7 @@ public:
         p.p_cores = (p_cnt > 0) ? p_cnt : 4;
         p.total_cores = (std::max)(p.p_cores, CpuTopology::total_physical_cores());
         p.draft_threads = (std::max)(1, (std::min)(4, p.p_cores));
+        p.numa_nodes = detect_numa_nodes();
 
         // 2. Detect RAM
 #if defined(_WIN32)
@@ -304,8 +332,10 @@ public:
             const uint32_t hd_k = read_gguf_u32(ctx, pfx + "attention.key_length", default_hd);
             const uint32_t hd_v = read_gguf_u32(ctx, pfx + "attention.value_length", hd_k);
             const uint32_t expert_count = read_gguf_u32(ctx, pfx + "expert_count", 0);
+            const uint32_t shared_kv = read_gguf_u32(ctx, pfx + "attention.shared_kv_layers", 0);
 
             l.n_layer = static_cast<int>(n_layer);
+            l.shared_kv_layers = shared_kv;
             l.n_head_kv = n_head_kv;
             l.head_dim_k = hd_k;
             l.head_dim_v = hd_v;
@@ -337,9 +367,11 @@ public:
                              const std::string& main_path,
                              const std::string& draft_path,
                              int n_ctx,
-                             bool kv_q4) {
+                             bool kv_q4,
+                             bool allow_auto_skip_draft = true) {
         hw.warning.clear();
         hw.offload_detail.clear();
+        hw.skip_neural_draft = false;
 
         if (hw.compute_mode == ComputeMode::CPU_ONLY) {
             hw.recommended_ngl_main = 0;
@@ -387,12 +419,13 @@ public:
         if (hw.compute_mode == ComputeMode::GPU_ONLY) {
             plan = plan_gpu_only(hw.gpu_free_mb, main_layout, draft_ptr, n_ctx, kv_q4);
         } else {
-            plan = plan_hybrid(hw.gpu_free_mb, hw.gpu_total_mb, main_layout, draft_ptr, n_ctx, kv_q4);
+            plan = plan_hybrid(hw.gpu_free_mb, hw.gpu_total_mb, main_layout, draft_ptr, n_ctx, kv_q4, allow_auto_skip_draft);
         }
 
         hw.recommended_ngl_main = plan.ngl_main;
         hw.recommended_ngl_draft = plan.ngl_draft;
         hw.use_moe_cpu_override = plan.moe_cpu_override;
+        hw.skip_neural_draft = plan.skip_neural_draft;
         hw.offload_detail = plan.detail;
         hw.warning = plan.warning;
         hw.summary = make_summary(hw);

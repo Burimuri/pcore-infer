@@ -9,11 +9,13 @@ namespace pcore {
 constexpr uint64_t kVramReserveMb = 1200;
 constexpr uint64_t kComputeMainMb = 512;
 constexpr uint64_t kComputeDraftMb = 128;
+constexpr uint64_t kSmallFullGpuMaxMb = 4200;
 
 struct GgufLayout {
     bool ok = false;
     bool is_moe = false;
     int n_layer = 0;
+    uint32_t shared_kv_layers = 0;
     uint32_t n_head_kv = 0;
     uint32_t head_dim_k = 0;
     uint32_t head_dim_v = 0;
@@ -27,6 +29,8 @@ struct OffloadPlan {
     int ngl_main = 0;
     int ngl_draft = 0;
     bool moe_cpu_override = false;
+    bool skip_neural_draft = false;
+    bool shared_kv_aligned = false;
     uint64_t kv_main_mb = 0;
     uint64_t kv_draft_mb = 0;
     uint64_t main_gpu_mb = 0;
@@ -58,10 +62,36 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
                                const GgufLayout& main,
                                const GgufLayout* draft,
                                int n_ctx,
-                               bool kv_q4) {
+                               bool kv_q4,
+                               bool allow_auto_skip_draft = true) {
+    (void)total_mb;
     OffloadPlan plan;
     plan.kv_main_mb = estimate_kv_mb(main, n_ctx, kv_q4);
     uint64_t budget = (free_mb > kVramReserveMb) ? (free_mb - kVramReserveMb) : 0ULL;
+
+    const uint64_t main_file_mb = bytes_to_mib_ceil(main.file_bytes);
+    const uint64_t main_overhead = plan.kv_main_mb + kComputeMainMb;
+    const uint64_t main_full_need = main_file_mb + main_overhead;
+    plan.need_full_mb = main_full_need;
+
+    // Small/medium models (<= ~4B Q4) that fit completely in free VRAM run lowest-latency
+    // directly on the GPU with lightweight N-gram drafting instead of loading an extra draft model.
+    if (allow_auto_skip_draft && main.ok && main.n_layer > 0 &&
+        main_file_mb <= kSmallFullGpuMaxMb && main_full_need <= budget) {
+        plan.ngl_main = 999;
+        plan.ngl_draft = 0;
+        plan.skip_neural_draft = (draft != nullptr && draft->ok);
+        plan.main_gpu_mb = main_file_mb;
+        plan.detail = "Hybrid plan: main all " + std::to_string(main.n_layer) + "/"
+                    + std::to_string(main.n_layer) + " layers on GPU";
+        if (plan.skip_neural_draft) {
+            plan.detail += ", N-gram drafting (skipping neural draft for small full-GPU model)";
+        }
+        plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
+                     + std::to_string(kVramReserveMb) + " MB VRAM reserve, "
+                     + std::to_string(free_mb) + " MB free";
+        return plan;
+    }
 
     bool draft_on_gpu = false;
     if (draft && draft->ok) {
@@ -76,7 +106,6 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         }
     }
 
-    const uint64_t main_overhead = plan.kv_main_mb + kComputeMainMb;
     budget -= (std::min)(budget, main_overhead);
 
     if (!main.ok || main.n_layer <= 0) {
@@ -87,7 +116,10 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         return plan;
     }
 
-    plan.moe_cpu_override = main.is_moe && total_mb >= 3584ULL && total_mb <= 12800ULL;
+    // For any MoE model larger than the remaining VRAM budget (regardless of GPU size:
+    // 4 GB, 8 GB, 12 GB, 16 GB, 24 GB+), keep Attention/Router/Shared Experts/KV/output
+    // on the GPU and offload only the large expert tensors to pinned P-Cores.
+    plan.moe_cpu_override = main.is_moe && (main_file_mb > budget);
 
     const uint64_t active_layer_bytes =
         (plan.moe_cpu_override && main.layer_bytes > main.expert_bytes)
@@ -114,6 +146,19 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         plan.main_gpu_mb = per_layer_mb * static_cast<uint64_t>(plan.ngl_main);
     }
 
+    // Protect models with shared KV caches (e.g., Gemma 4) from splitting consumer layers
+    // away from their KV producer layers across CPU and GPU.
+    if (main.shared_kv_layers > 0 &&
+        main.shared_kv_layers < static_cast<uint32_t>(main.n_layer) &&
+        plan.ngl_main < main.n_layer) {
+        const int n_kv_owned = main.n_layer - static_cast<int>(main.shared_kv_layers);
+        if (plan.ngl_main > n_kv_owned) {
+            plan.ngl_main = n_kv_owned;
+            plan.main_gpu_mb = per_layer_mb * static_cast<uint64_t>(plan.ngl_main);
+            plan.shared_kv_aligned = true;
+        }
+    }
+
     std::string layers_str = (plan.ngl_main >= 999)
         ? ("all " + std::to_string(main.n_layer) + "/" + std::to_string(main.n_layer))
         : (std::to_string(plan.ngl_main) + "/" + std::to_string(main.n_layer));
@@ -124,6 +169,9 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
     }
     if (plan.moe_cpu_override) {
         plan.detail += ", MoE experts on CPU";
+    }
+    if (plan.shared_kv_aligned) {
+        plan.detail += ", shared-KV aligned";
     }
     plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
                  + std::to_string(kVramReserveMb) + " MB VRAM reserve, "

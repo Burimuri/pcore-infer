@@ -133,7 +133,8 @@ public:
               const HardwareProfile& hw,
               int ctx_override = 0,
               bool enable_draft = true,
-              bool kv_q4 = false)
+              bool kv_q4 = false,
+              bool allow_auto_skip_draft = true)
     {
         std::lock_guard<std::mutex> lock(mu_);
         unload_unlocked();
@@ -142,6 +143,7 @@ public:
         last_ctx_override_ = ctx_override;
         last_enable_draft_ = enable_draft;
         last_kv_q4_ = kv_q4;
+        last_allow_auto_skip_draft_ = allow_auto_skip_draft;
         n_ctx_ = (ctx_override > 0) ? ctx_override : hw.recommended_ctx;
         use_draft_ = enable_draft;
         kv_q4_ = kv_q4;
@@ -155,7 +157,7 @@ public:
 #endif
 
         HardwareProfile planned = hw;
-        HardwareAuto::plan_offload(planned, main_path, (enable_draft ? draft_path : ""), n_ctx_, kv_q4);
+        HardwareAuto::plan_offload(planned, main_path, (enable_draft ? draft_path : ""), n_ctx_, kv_q4, allow_auto_skip_draft);
         {
             std::lock_guard<std::mutex> hlock(hw_mu_);
             hw_ = planned;
@@ -225,7 +227,7 @@ public:
         vocab_main_ = llama_model_get_vocab(model_main_);
         n_vocab_ = llama_vocab_n_tokens(vocab_main_);
 
-        if (use_draft_ && !draft_path.empty()) {
+        if (use_draft_ && !draft_path.empty() && !planned.skip_neural_draft) {
             llama_model_params d_mparams = llama_model_default_params();
             d_mparams.n_gpu_layers = planned.recommended_ngl_draft;
             d_mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
@@ -316,6 +318,7 @@ public:
         int ctx_ov = 0;
         bool en_draft = true;
         bool kv_q4 = false;
+        bool auto_skip = true;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (last_main_.empty()) return false;
@@ -324,8 +327,9 @@ public:
             ctx_ov = last_ctx_override_;
             en_draft = last_enable_draft_;
             kv_q4 = last_kv_q4_;
+            auto_skip = last_allow_auto_skip_draft_;
         }
-        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4);
+        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4, auto_skip);
     }
 
     void unload() {
@@ -1055,6 +1059,7 @@ private:
     int last_ctx_override_ = 0;
     bool last_enable_draft_ = true;
     bool last_kv_q4_ = false;
+    bool last_allow_auto_skip_draft_ = true;
     std::string model_name_;
     llama_model* model_main_ = nullptr;
     llama_context* ctx_main_ = nullptr;

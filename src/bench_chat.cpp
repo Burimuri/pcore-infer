@@ -256,7 +256,7 @@ int main(int argc, char** argv) try {
 
     for (int mode = 0; mode < kModes; ++mode) {
         pcore::InferenceEngine engine;
-        if (!engine.load(cfg.main_path, mode == 2 ? cfg.draft_path : "", hw, cfg.ctx, mode != 0) ||
+        if (!engine.load(cfg.main_path, mode == 2 ? cfg.draft_path : "", hw, cfg.ctx, mode != 0, false, false) ||
             (mode == 2 && !engine.has_neural_draft())) {
             throw std::runtime_error("Failed to load main/draft model (check matching tokenizer/vocab)");
         }

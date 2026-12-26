@@ -66,9 +66,13 @@ int main(int argc, char** argv) {
     auto hw = pcore::HardwareAuto::detect(compute_mode);
     bool pinned = CpuTopology::pin_process_to_p_cores();
 
-    std::cout << "=== pcore-infer v3.6 ===\n";
+    std::cout << "=== pcore-infer v3.7 ===\n";
     std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
-              << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB\n";
+              << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB";
+    if (hw.numa_nodes > 1) {
+        std::cout << " | NUMA: " << hw.numa_nodes << " nodes";
+    }
+    std::cout << "\n";
     std::cout << "Compute  : " << pcore::compute_mode_label(hw.compute_mode);
     if (hw.gpu_probed && hw.gpu_available) {
         std::cout << " | GPU: " << hw.gpu_backend;
@@ -85,7 +89,8 @@ int main(int argc, char** argv) {
     engine.set_hardware(hw);
 
     if (!model_path.empty()) {
-        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4)) {
+        const bool allow_auto_skip = (draft_mode != pcore::DraftMode::Neural);
+        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4, allow_auto_skip)) {
             std::cerr << "Error: Failed to load model.\n";
             return 1;
         }

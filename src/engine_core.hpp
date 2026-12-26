@@ -26,6 +26,7 @@ struct GenerationStats {
     double elapsed_sec = 0.0;
     double tok_per_sec = 0.0;
     int ram_passes = 0;
+    int draft_proposed = 0;
     int draft_hits = 0;
     int cached_prefix_tokens = 0;
     int prompt_tokens = 0;
@@ -269,6 +270,7 @@ public:
             for (size_t i = 0; i < guessed.size(); ++i) {
                 batch_add(batch_main_, guessed[i], n_past_main + 1 + static_cast<int>(i), true);
             }
+            stats.draft_proposed += static_cast<int>(guessed.size());
             if (llama_decode(ctx_main_, batch_main_) != 0) {
                 clear_cache_unlocked();
                 return stats;

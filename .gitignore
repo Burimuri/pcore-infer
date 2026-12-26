@@ -25,3 +25,6 @@ models/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local benchmark reports
+benchmark-results.md

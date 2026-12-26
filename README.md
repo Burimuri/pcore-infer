@@ -82,6 +82,24 @@ cmake --build build --config Release --target pcore-chat-bench pcore-core-test p
 
 `pcore-chat-bench` also checks follow-up chat with and without the cache after stopping at a single output token. `pcore-core-test` tests the tokenizer and compares serial versus tiled prompt prefill. Building `pcore-core` standalone requires neither llama.cpp nor any downloads: run `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in an x64 Developer PowerShell.
 
+### Multi-Model Speculative Drafting Suite
+
+To benchmark 10:1+ target/draft pairs with matching tokenizers across normal prose (`text`), C++ refactoring (`code`), and cached multi-turn follow-up (`follow`) prompts — reporting TTFT, decode tok/s, speedup vs. baseline, and draft acceptance rate with lossless greedy verification — run [`scripts/run_benchmarks.ps1`](scripts/run_benchmarks.ps1) on Windows:
+
+```powershell
+# Default pairs: Qwen3-30B-A3B + Qwen3-0.6B, Qwen2.5-14B + Qwen2.5-0.5B,
+# Llama-3.1-8B + Llama-3.2-1B (all Q4_K_M), plus pcore-core (Q4_0 & Q8_0)
+.\scripts\run_benchmarks.ps1
+
+# Include Llama-3.3-70B-Instruct (Q4_K_M, ~42.5 GB download)
+.\scripts\run_benchmarks.ps1 -Include70B
+
+# Run a single pair only
+.\scripts\run_benchmarks.ps1 -Pairs qwen2.5-14b -SkipCore
+```
+
+Results (hardware summary, Markdown tables, and raw CSV) are written to `benchmark-results.md` (git-ignored). You can also invoke `pcore-chat-bench` directly with `--tokens N --reps R --ctx C --conf F --label NAME`.
+
 ## License and Third-Party Notices
 
 First-party project code is licensed under the [MIT License](LICENSE). The chat binary uses [llama.cpp](https://github.com/ggml-org/llama.cpp) and [cpp-httplib](https://github.com/yhirose/cpp-httplib); pinned versions and offline build instructions are documented in [third_party/README.md](third_party/README.md). Dependencies and model weights are governed by their respective licenses.

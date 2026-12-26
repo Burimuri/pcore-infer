@@ -215,7 +215,7 @@ jobs:
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           if [[ -f ../RELEASE_NOTES.md ]]; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "pcore-infer $RELEASE_TAG – Adaptive N-Gram Gate & UI Polish" \
+              --title "pcore-infer $RELEASE_TAG – Live Change-Model Switcher & Per-Chat Model Memory" \
               --notes-file ../RELEASE_NOTES.md \
               *.zip *.tar.gz SHA256SUMS.txt
           else
@@ -225,7 +225,7 @@ jobs:
               NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 CPU (AVX2/FMA/F16C), Windows x64 Vulkan GPU, and Linux x64 CPU packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
             fi
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "pcore-infer $RELEASE_TAG – Adaptive N-Gram Gate & UI Polish" \
+              --title "pcore-infer $RELEASE_TAG – Live Change-Model Switcher & Per-Chat Model Memory" \
               --notes "$NOTES" \
               *.zip *.tar.gz SHA256SUMS.txt
           fi

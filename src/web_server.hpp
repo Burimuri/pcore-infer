@@ -646,6 +646,8 @@ struct DownloadState {
     double speed_mbps = 0.0;
     std::string message = "Select a model to download and start";
     std::string active_model;
+    std::string active_preset_id;
+    std::string active_model_file;
     std::string status = "Select a model preset";
 };
 
@@ -759,7 +761,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.7.1 — Local AI</title>
+<title>pcore-infer v3.8.0 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -768,6 +770,28 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   .badge{font-size:12px;background:#238636;color:#fff;padding:4px 10px;border-radius:12px}
   .badge-dim{font-size:12px;background:#21262d;border:1px solid #30363d;color:#c9d1d9;padding:3px 9px;border-radius:12px}
   .badge-info{font-size:11px;background:#1f2d3d;border:1px solid #2c4d75;color:#79c0ff;padding:3px 9px;border-radius:12px}
+  .mdl-wrap{position:relative;display:inline-flex}
+  .mdl-btn{cursor:pointer;display:inline-flex;align-items:center;gap:6px;font-family:inherit;font-size:12px;padding:4px 10px;border-radius:12px;background:#21262d;border:1px solid #30363d;color:#e6edf3}
+  .mdl-btn:hover{border-color:#58a6ff;background:#293038}
+  .mdl-btn.loaded{border-color:#2ea043;background:#122d1b;color:#e6edf3}
+  .mdl-btn.busy{border-color:#1f6feb;background:#13233a;color:#79c0ff}
+  .mdl-dot{width:7px;height:7px;border-radius:50%;background:#8b949e;flex-shrink:0}
+  .mdl-btn.loaded .mdl-dot{background:#3fb950}
+  .mdl-btn.busy .mdl-dot{background:#58a6ff}
+  #model-menu{display:none;position:absolute;top:calc(100% + 6px);left:0;min-width:280px;max-width:360px;max-height:360px;overflow-y:auto;background:#161b22;border:1px solid #30363d;border-radius:10px;padding:6px;box-shadow:0 12px 32px rgba(0,0,0,.65);z-index:60}
+  #model-menu.open{display:block}
+  .mm-hdr{font-size:11px;color:#8b949e;padding:4px 8px 6px;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+  .mm-item{width:100%;display:flex;justify-content:space-between;align-items:center;gap:8px;text-align:left;background:transparent;border:1px solid transparent;border-radius:7px;color:#e6edf3;padding:7px 9px;font-size:12px;cursor:pointer;font-family:inherit}
+  .mm-item:hover:not(:disabled){background:#21262d;border-color:#30363d}
+  .mm-item.act{background:#122d1b;border-color:#238636}
+  .mm-item:disabled{opacity:.65;cursor:default}
+  .mm-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+  .mm-tag{font-size:10px;color:#8b949e;white-space:nowrap}
+  .mm-item.act .mm-tag{color:#3fb950;font-weight:600}
+  .mm-empty{font-size:12px;color:#8b949e;padding:8px}
+  .mm-sep{height:1px;background:#30363d;margin:6px 0}
+  .mm-browse{width:100%;background:#1f6feb;color:#fff;border:none;border-radius:7px;padding:8px 10px;font-size:12px;font-weight:600;cursor:pointer}
+  .mm-browse:hover{background:#388bfd}
   .btn-sec{background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px}
   .btn-sec:hover{background:#30363d}
   #app{flex:1;display:flex;min-height:0;overflow:hidden}
@@ -786,10 +810,17 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   .ci-del:hover{color:#ff7b72;background:#3d1a1e}
   .ci-models{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
   .ci-m{font-size:10px;background:#1f2d3d;border:1px solid #2c4d75;color:#79c0ff;padding:1px 6px;border-radius:999px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .ci-m.start{background:#122d1b;border-color:#238636;color:#3fb950}
+  .ci-m.last{background:#122d1b;border-color:#238636;color:#3fb950;font-weight:600}
   .ci-meta{font-size:10px;color:#8b949e;margin-top:4px}
   #main-pane{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
-  #chat-model-bar{display:none;font-size:12px;color:#c9d1d9;background:#1f2d3d;border-bottom:1px solid #2c4d75;padding:7px 16px;text-align:center}
+  #chat-model-bar{display:none;font-size:12px;color:#c9d1d9;background:#1f2d3d;border-bottom:1px solid #2c4d75;padding:7px 14px;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap}
+  #chat-model-bar.busy{background:#13233a;border-bottom-color:#1f6feb;color:#79c0ff}
+  #chat-model-bar.err{background:#3d1a1e;border-bottom-color:#f85149;color:#ffa198}
+  .bar-btn{background:#238636;color:#fff;border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:600;cursor:pointer}
+  .bar-btn:hover{background:#2ea043}
+  .bar-btn.sec{background:#21262d;border:1px solid #30363d;color:#e6edf3;font-weight:500}
+  .bar-btn.sec:hover{background:#30363d}
+  .bar-btn:disabled{opacity:.5;cursor:not-allowed}
   .msg-model{font-size:11px;color:#79c0ff;margin-bottom:5px;font-weight:600}
   .panel{padding:18px 20px;max-width:960px;width:calc(100% - 32px);margin:14px auto 0;background:#161b22;border:1px solid #30363d;border-radius:12px;display:none}
   #setup{max-height:72vh;overflow-y:auto}
@@ -809,6 +840,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   #presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(390px,1fr));gap:10px}
   .preset{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;background:#0d1117;border:1px solid #30363d;border-radius:10px}
   .preset.downloaded{border-color:#2ea043}
+  .preset.active-mdl{border-color:#58a6ff;background:#0f1d2e}
   .p-info{min-width:0}
   .p-title{font-weight:600;font-size:14px;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .p-tags{display:flex;gap:5px;flex-wrap:wrap;font-size:11px;color:#8b949e;align-items:center}
@@ -816,6 +848,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   .tag-cat{background:#1f2d3d;border-color:#2c4d75;color:#79c0ff}
   .tag-new{background:#2d1f47;border-color:#8957e5;color:#d2a8ff;font-weight:600}
   .tag-ok{background:#122d1b;border-color:#238636;color:#3fb950}
+  .tag-act{background:#13233a;border-color:#58a6ff;color:#79c0ff;font-weight:600}
   .tag-local{background:#302310;border-color:#9e6a03;color:#e3b341}
   .p-size{margin-top:6px;font-size:12px;color:#8b949e}
   .p-actions{display:flex;gap:6px;flex-shrink:0}
@@ -828,6 +861,8 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   .s-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
   .s-field{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#c9d1d9}
   .s-field.full{grid-column:1 / -1}
+  .s-check{flex-direction:row;align-items:center;gap:8px;cursor:pointer}
+  .s-check input{width:15px;height:15px;accent-color:#1f6feb}
   .s-field input,.s-field select,.s-field textarea{background:#0d1117;border:1px solid #30363d;border-radius:8px;color:#e6edf3;padding:8px 10px;font-size:13px;font-family:inherit}
   .s-field textarea{min-height:68px;resize:vertical}
   .s-hint{font-size:11px;color:#8b949e}
@@ -868,9 +903,16 @@ static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
     <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
-    <strong>&#9889; pcore-infer v3.7.1</strong>
+    <strong>&#9889; pcore-infer v3.8.0</strong>
     <span class="badge" id="hw">Loading...</span>
-    <span class="badge-dim" id="active-model">No model loaded</span>
+    <div class="mdl-wrap" id="mdl-wrap">
+      <button type="button" class="mdl-btn" id="active-model-btn" onclick="toggleModelMenu(event)" title="Change active model or download new models">
+        <span class="mdl-dot"></span>
+        <span id="active-model">No model loaded</span>
+        <span>&#9662;</span>
+      </button>
+      <div id="model-menu"></div>
+    </div>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
   </div>
   <div class="hdr-right">
@@ -881,7 +923,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
     </div>
     <button class="btn-sec" type="button" onclick="newChat()">+ New Chat</button>
     <button class="btn-sec" type="button" onclick="toggleSettings()">Settings</button>
-    <button class="btn-sec" type="button" onclick="toggleSetup()">Models</button>
+    <button class="btn-sec" type="button" onclick="toggleSetup()" title="Download, manage, or switch models">Models</button>
   </div>
 </header>
 <div id="app">
@@ -928,6 +970,10 @@ static const char* kChatHtmlBody = R"HTML(<body>
     </label>
     <label class="s-field"><span>Top-P (<span id="s-topp-v">0.90</span>)</span>
       <input id="s-topp" type="range" min="0.1" max="1.0" step="0.05" oninput="updateRangeLabels()" onchange="saveSettings()"/>
+    </label>
+    <label class="s-field full s-check">
+      <input id="s-autosw" type="checkbox" onchange="saveSettings()"/>
+      <span>Auto-switch to each chat&rsquo;s last-used model when opening a saved chat</span>
     </label>
   </div>
 </div>
@@ -980,7 +1026,7 @@ const settingsEl = document.getElementById('settings');
 const sendBtn = document.getElementById('send-btn');
 
 function loadSettings(){
-  let s = {sys:'', draft:'auto', kv:'q8', max:1024, temp:0.0, topp:0.9};
+  let s = {sys:'', draft:'auto', kv:'q8', max:1024, temp:0.0, topp:0.9, autosw:false};
   try { Object.assign(s, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch {}
   document.getElementById('s-sys').value = s.sys || '';
   document.getElementById('s-draft').value = s.draft || 'auto';
@@ -988,17 +1034,21 @@ function loadSettings(){
   document.getElementById('s-max').value = Math.max(128, Math.min(4096, Number(s.max) || 1024));
   document.getElementById('s-temp').value = Math.max(0, Math.min(1.2, Number(s.temp) || 0));
   document.getElementById('s-topp').value = Math.max(0.1, Math.min(1.0, Number(s.topp) || 0.9));
+  const aw = document.getElementById('s-autosw');
+  if(aw) aw.checked = !!s.autosw;
   updateRangeLabels();
   return s;
 }
 function getSettings(){
+  const aw = document.getElementById('s-autosw');
   return {
     sys: document.getElementById('s-sys').value.trim(),
     draft: document.getElementById('s-draft').value,
     kv: document.getElementById('s-kv').value,
     max: Math.max(128, Math.min(4096, parseInt(document.getElementById('s-max').value, 10) || 1024)),
     temp: parseFloat(document.getElementById('s-temp').value) || 0,
-    topp: parseFloat(document.getElementById('s-topp').value) || 0.9
+    topp: parseFloat(document.getElementById('s-topp').value) || 0.9,
+    autosw: !!(aw && aw.checked)
   };
 }
 function updateRangeLabels(){
@@ -1121,21 +1171,23 @@ function renderPresets(){
         ? `Main: ${fmtMB(p.main_mb)} &middot; Draft: ${fmtMB(p.draft_mb)} &middot; Total: ${fmtMB(p.total_mb)}`
         : `Download: ${fmtMB(p.total_mb)}`;
       const hasPartial = !p.downloaded && p.partial_mb > 0.5;
+      const isAct = !!(activePresetId && activePresetId === p.id);
       const btnCls = hasPartial ? 'p-btn resume' : 'p-btn';
-      const btnLabel = p.downloaded ? 'Load' : (hasPartial ? `Resume (${p.partial_mb.toFixed(0)} MB)` : `Download (${p.total_mb.toFixed(0)} MB)`);
+      const btnLabel = isAct ? 'Active' : (p.downloaded ? 'Load' : (hasPartial ? `Resume (${p.partial_mb.toFixed(0)} MB)` : `Download (${p.total_mb.toFixed(0)} MB)`));
       const newTag = p.is_latest ? '<span class="tag tag-new">NEW</span>' : '';
+      const actTag = isAct ? '<span class="tag tag-act">Active</span>' : '';
       const dlTag = p.downloaded ? '<span class="tag tag-ok">Downloaded</span>' : '';
       const extraInfo = hasPartial ? ` &middot; On disk: ${p.partial_mb.toFixed(1)} MB / ${p.total_mb.toFixed(1)} MB` : '';
       const delBtn = (p.downloaded || hasPartial)
-        ? `<button class="p-btn del" ${isBusy?'disabled':''} onclick="deletePreset('${esc(p.id)}','${esc(p.name)}')">Delete</button>` : '';
-      cards.push(`<div class="preset ${p.downloaded?'downloaded':''}">
+        ? `<button class="p-btn del" ${isBusy||isGenerating?'disabled':''} onclick="deletePreset('${esc(p.id)}','${esc(p.name)}')">Delete</button>` : '';
+      cards.push(`<div class="preset ${isAct?'active-mdl':(p.downloaded?'downloaded':'')}">
         <div class="p-info">
           <div class="p-title" title="${esc(p.name)}">${esc(p.name)}</div>
-          <div class="p-tags">${newTag}<span class="tag tag-cat">${esc(p.category)}</span><span class="tag">${p.ram_gb} GB RAM</span><span class="tag">${esc(p.quant)}</span><span class="tag">${esc(p.draft_label)}</span>${dlTag}</div>
+          <div class="p-tags">${actTag}${newTag}<span class="tag tag-cat">${esc(p.category)}</span><span class="tag">${p.ram_gb} GB RAM</span><span class="tag">${esc(p.quant)}</span><span class="tag">${esc(p.draft_label)}</span>${dlTag}</div>
           <div class="p-size">${sizeTxt}${extraInfo}</div>
         </div>
         <div class="p-actions">
-          <button class="${btnCls}" ${isBusy?'disabled':''} onclick="loadPreset('${esc(p.id)}')">${btnLabel}</button>${delBtn}
+          <button class="${btnCls}" ${isBusy||isGenerating||isAct?'disabled':''} onclick="loadPreset('${esc(p.id)}')">${btnLabel}</button>${delBtn}
         </div>
       </div>`);
     }
@@ -1143,15 +1195,16 @@ function renderPresets(){
   if(activeCategory === 'All' || activeCategory === 'Downloaded' || activeCategory === 'Local'){
     for(const m of localModels){
       if(q && !m.file.toLowerCase().includes(q)) continue;
-      cards.push(`<div class="preset downloaded">
+      const isAct = (!activePresetId && activeModelFile === m.file);
+      cards.push(`<div class="preset ${isAct?'active-mdl':'downloaded'}">
         <div class="p-info">
           <div class="p-title" title="${esc(m.file)}">${esc(m.file)}</div>
-          <div class="p-tags"><span class="tag tag-local">Local GGUF</span><span class="tag tag-ok">On Disk</span></div>
+          <div class="p-tags">${isAct?'<span class="tag tag-act">Active</span>':''}<span class="tag tag-local">Local GGUF</span><span class="tag tag-ok">On Disk</span></div>
           <div class="p-size">Size: ${fmtMB(m.mb)}</div>
         </div>
         <div class="p-actions">
-          <button class="p-btn" ${isBusy?'disabled':''} onclick="loadLocal('${esc(m.file)}')">Load</button>
-          <button class="p-btn del" ${isBusy?'disabled':''} onclick="deleteLocal('${esc(m.file)}')">Delete</button>
+          <button class="p-btn" ${isBusy||isGenerating||isAct?'disabled':''} onclick="loadLocal('${esc(m.file)}')">${isAct?'Active':'Load'}</button>
+          <button class="p-btn del" ${isBusy||isGenerating?'disabled':''} onclick="deleteLocal('${esc(m.file)}')">Delete</button>
         </div>
       </div>`);
     }
@@ -1185,11 +1238,13 @@ function updateProgress(dl){
 async function refreshInfo(){
   const d = await fetch('/api/info').then(r => r.json());
   activeModelName = d.loaded ? (d.active_model || 'Local model') : '';
+  activePresetId = d.loaded ? (d.active_preset_id || '') : '';
+  activeModelFile = d.loaded ? (d.active_model_file || '') : '';
   activeThinkStart = d.think_start || '';
   activeThinkEnd = d.think_end || '';
+  lastDlState = d.download || null;
   applyHw(d);
-  document.getElementById('active-model').textContent = d.loaded ? ('Active: ' + activeModelName) : 'No model loaded';
-  updateChatModelBar();
+  updateModelBtn(d);
   const db = document.getElementById('draft-badge');
   if(d.loaded){
     db.style.display = 'inline-block';
@@ -1199,45 +1254,57 @@ async function refreshInfo(){
   isBusy = !!(d.download && d.download.busy);
   allPresets = d.presets || [];
   localModels = d.local_models || [];
-  if(!d.loaded) setup.style.display = 'block';
+  if(!d.loaded || (d.download && (d.download.phase === 'downloading' || d.download.phase === 'error'))){
+    setup.style.display = 'block';
+  }
   updateProgress(d.download);
   renderFilters();
   renderPresets();
+  renderModelMenu();
+  updateChatModelBar();
   if(isBusy && !pollTimer){
     pollTimer = setInterval(refreshInfo, 500);
-  } else if(!isBusy && pollTimer){
-    clearInterval(pollTimer); pollTimer = null;
+  } else if(!isBusy){
+    const hadPoll = !!pollTimer;
+    if(hadPoll){ clearInterval(pollTimer); pollTimer = null; }
     if(d.download && d.download.phase === 'ready' && d.loaded){
-      setTimeout(() => { if(!isBusy) setup.style.display = 'none'; }, 1200);
+      if(pendingChatAssignId) onModelReadyAssign();
+      if(hadPoll) setTimeout(() => { if(!isBusy) setup.style.display = 'none'; }, 900);
+    } else if(d.download && d.download.phase === 'error'){
+      pendingChatAssignId = null;
     }
   }
 }
 
-function toggleSetup(){ setup.style.display = (setup.style.display === 'block') ? 'none' : 'block'; if(setup.style.display==='block') settingsEl.style.display='none'; }
-function toggleSettings(){ settingsEl.style.display = (settingsEl.style.display === 'block') ? 'none' : 'block'; if(settingsEl.style.display==='block') setup.style.display='none'; }
+function toggleSetup(){ closeModelMenu(); setup.style.display = (setup.style.display === 'block') ? 'none' : 'block'; if(setup.style.display==='block') settingsEl.style.display='none'; }
+function toggleSettings(){ closeModelMenu(); settingsEl.style.display = (settingsEl.style.display === 'block') ? 'none' : 'block'; if(settingsEl.style.display==='block') setup.style.display='none'; }
 async function newChat(){ await startNewChat(); }
-async function loadPreset(id){
-  if(isBusy) return;
+async function loadPreset(id, opts){
+  if(isBusy || isGenerating) return;
+  markChatAssign(opts);
   const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
-  const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id) + kv + modeParam(), {method:'POST'}).then(x => x.json());
+  const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id) + kv + modeParam(), {method:'POST'}).then(x => x.json()).catch(() => ({ok:false, message:'Failed to start model switch.'}));
   document.getElementById('dl-status').textContent = r.message || '';
-  if(r.ok) refreshInfo();
+  if(!r.ok) pendingChatAssignId = null;
+  refreshInfo();
 }
-async function loadLocal(file){
-  if(isBusy) return;
+async function loadLocal(file, opts){
+  if(isBusy || isGenerating) return;
+  markChatAssign(opts);
   const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
-  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file) + kv + modeParam(), {method:'POST'}).then(x => x.json());
+  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file) + kv + modeParam(), {method:'POST'}).then(x => x.json()).catch(() => ({ok:false, message:'Failed to start model switch.'}));
   document.getElementById('dl-status').textContent = r.message || '';
-  if(r.ok) refreshInfo();
+  if(!r.ok) pendingChatAssignId = null;
+  refreshInfo();
 }
 async function deletePreset(id, name){
-  if(isBusy || !confirm(`Delete downloaded files for ${name}?`)) return;
+  if(isBusy || isGenerating || !confirm(`Delete downloaded files for ${name}?`)) return;
   const r = await fetch('/api/delete_model?id=' + encodeURIComponent(id), {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
   refreshInfo();
 }
 async function deleteLocal(file){
-  if(isBusy || !confirm(`Delete models/${file}?`)) return;
+  if(isBusy || isGenerating || !confirm(`Delete models/${file}?`)) return;
   const r = await fetch('/api/delete_model?file=' + encodeURIComponent(file), {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
   refreshInfo();
@@ -1257,13 +1324,14 @@ function setGenState(on){
 
 document.getElementById('f').onsubmit = async (e) => {
   e.preventDefault();
-  if(isGenerating) return;
+  if(isGenerating || isBusy) return;
   const q = inp.value.trim();
   if(!q) return;
   inp.value = '';
   const cfg = getSettings();
   const usedModel = activeModelName || 'Local model';
-  const cur = ensureActiveChat(q, usedModel);
+  const usedRef = getCurrentModelRef();
+  const cur = ensureActiveChat(q, usedModel, usedRef);
   const userMsg = {role:'user', content:q};
   history.push(userMsg);
   cur.messages.push(userMsg);
@@ -1352,7 +1420,7 @@ document.getElementById('f').onsubmit = async (e) => {
     const botMsg = {role:'assistant', content:full, model:usedModel, stats:statsHtml, ts:activeThinkStart, te:activeThinkEnd};
     history.push(botMsg);
     cur.messages.push(botMsg);
-    recordChatModel(cur, usedModel);
+    recordChatModel(cur, usedModel, usedRef);
     cur.updatedAt = Date.now();
     saveChats();
     renderChatList();
@@ -1457,8 +1525,129 @@ const CHATS_KEY = 'pcore_chats_v1';
 let chats = [];
 let activeChatId = null;
 let activeModelName = '';
+let activePresetId = '';
+let activeModelFile = '';
 let activeThinkStart = '';
 let activeThinkEnd = '';
+let lastDlState = null;
+let pendingChatAssignId = null;
+
+function getCurrentModelRef(){
+  if(activePresetId) return {kind:'preset', id:activePresetId};
+  if(activeModelFile) return {kind:'local', file:activeModelFile};
+  return null;
+}
+function getChatLastModel(c){
+  if(!c) return '';
+  if(c.lastModel) return c.lastModel;
+  if(Array.isArray(c.models) && c.models.length) return c.models[c.models.length - 1];
+  return c.startedModel || '';
+}
+function resolveModelRef(ref, name){
+  if(ref && ref.kind === 'preset' && ref.id){
+    const p = allPresets.find(x => x.id === ref.id);
+    if(p) return {kind:'preset', id:p.id, name:p.name, downloaded:!!p.downloaded, partial_mb:p.partial_mb || 0};
+  }
+  if(ref && ref.kind === 'local' && ref.file){
+    const m = localModels.find(x => x.file === ref.file);
+    if(m) return {kind:'local', file:m.file, name:m.file, downloaded:true, partial_mb:0};
+  }
+  if(name){
+    const lo = String(name).toLowerCase();
+    const p = allPresets.find(x => x.id.toLowerCase() === lo || x.name.toLowerCase() === lo);
+    if(p) return {kind:'preset', id:p.id, name:p.name, downloaded:!!p.downloaded, partial_mb:p.partial_mb || 0};
+    const m = localModels.find(x => x.file.toLowerCase() === lo);
+    if(m) return {kind:'local', file:m.file, name:m.file, downloaded:true, partial_mb:0};
+  }
+  return null;
+}
+function isRefActive(ref, name){
+  if(!activeModelName) return false;
+  if(ref && ref.kind === 'preset' && ref.id) return activePresetId === ref.id;
+  if(ref && ref.kind === 'local' && ref.file) return !activePresetId && activeModelFile === ref.file;
+  return !!(name && (activeModelName === name || activeModelFile === name));
+}
+function markChatAssign(opts){
+  const assign = (!opts || opts.assignToChat !== false);
+  pendingChatAssignId = (assign && activeChatId) ? activeChatId : null;
+}
+function onModelReadyAssign(){
+  const cid = pendingChatAssignId;
+  pendingChatAssignId = null;
+  if(!cid || !activeModelName) return;
+  const c = chats.find(x => x.id === cid);
+  if(!c) return;
+  recordChatModel(c, activeModelName, getCurrentModelRef());
+  c.updatedAt = Date.now();
+  saveChats();
+  renderChatList();
+  updateChatModelBar();
+}
+
+function updateModelBtn(d){
+  const btn = document.getElementById('active-model-btn');
+  const txt = document.getElementById('active-model');
+  if(!btn || !txt) return;
+  const busy = !!(d && d.download && d.download.busy);
+  if(busy){
+    const dl = d.download;
+    btn.className = 'mdl-btn busy';
+    txt.textContent = dl.phase === 'downloading'
+      ? `Downloading ${(dl.percent||0).toFixed(0)}%...`
+      : `Switching to ${dl.preset_name || 'model'}...`;
+  } else if(d && d.loaded){
+    btn.className = 'mdl-btn loaded';
+    txt.textContent = activeModelName + ' \u00b7 Change';
+  } else {
+    btn.className = 'mdl-btn';
+    txt.textContent = 'Select Model';
+  }
+}
+function toggleModelMenu(ev){
+  if(ev) ev.stopPropagation();
+  const menu = document.getElementById('model-menu');
+  if(!menu) return;
+  const open = !menu.classList.contains('open');
+  if(open){ renderModelMenu(); menu.classList.add('open'); }
+  else menu.classList.remove('open');
+}
+function closeModelMenu(){
+  const menu = document.getElementById('model-menu');
+  if(menu) menu.classList.remove('open');
+}
+function openModelBrowser(){
+  closeModelMenu();
+  setup.style.display = 'block';
+  settingsEl.style.display = 'none';
+}
+function renderModelMenu(){
+  const menu = document.getElementById('model-menu');
+  if(!menu) return;
+  const rows = [];
+  const dis = (isBusy || isGenerating) ? 'disabled' : '';
+  for(const p of allPresets){
+    if(!p.downloaded) continue;
+    const act = (activePresetId && activePresetId === p.id);
+    rows.push(`<button type="button" class="mm-item${act?' act':''}" ${act||dis?'disabled':''} onclick="closeModelMenu();loadPreset('${esc(p.id)}')">`
+      + `<span class="mm-name" title="${esc(p.name)}">${esc(p.name)}</span>`
+      + `<span class="mm-tag">${act?'Active':esc(p.quant)}</span></button>`);
+  }
+  for(const m of localModels){
+    const act = (!activePresetId && activeModelFile === m.file);
+    rows.push(`<button type="button" class="mm-item${act?' act':''}" ${act||dis?'disabled':''} onclick="closeModelMenu();loadLocal('${esc(m.file)}')">`
+      + `<span class="mm-name" title="${esc(m.file)}">${esc(m.file)}</span>`
+      + `<span class="mm-tag">${act?'Active':'Local'}</span></button>`);
+  }
+  menu.innerHTML = `<div class="mm-hdr">Switch Model (No Restart)</div>`
+    + (rows.length ? rows.join('') : '<div class="mm-empty">No downloaded models yet.</div>')
+    + `<div class="mm-sep"></div>`
+    + `<button type="button" class="mm-browse" onclick="openModelBrowser()">Browse / Download Models...</button>`;
+}
+document.addEventListener('click', (e) => {
+  const wrap = document.getElementById('mdl-wrap');
+  if(wrap && !wrap.contains(e.target)) closeModelMenu();
+});
+document.addEventListener('keydown', (e) => { if(e.key === 'Escape') closeModelMenu(); });
 
 function toggleSidebar(){
   document.getElementById('sidebar').classList.toggle('hidden');
@@ -1469,13 +1658,15 @@ function fmtChatTime(ts){
   const pad = n => String(n).padStart(2, '0');
   return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
-function recordChatModel(c, name){
+function recordChatModel(c, name, ref){
   if(!c || !name) return;
   if(!c.startedModel) c.startedModel = name;
+  c.lastModel = name;
+  if(ref) c.lastModelRef = ref;
   if(!Array.isArray(c.models)) c.models = [];
   if(!c.models.includes(name)) c.models.push(name);
 }
-function ensureActiveChat(firstText, modelName){
+function ensureActiveChat(firstText, modelName, ref){
   let c = chats.find(x => x.id === activeChatId);
   if(c) return c;
   const id = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
@@ -1483,6 +1674,8 @@ function ensureActiveChat(firstText, modelName){
   c = {
     id, title,
     startedModel: modelName || '',
+    lastModel: modelName || '',
+    lastModelRef: ref || null,
     models: modelName ? [modelName] : [],
     createdAt: Date.now(),
     updatedAt: Date.now(),
@@ -1520,8 +1713,14 @@ function renderChatList(){
   }
   el.innerHTML = chats.map(c => {
     const cls = c.id === activeChatId ? 'ci active' : 'ci';
-    const ms = Array.isArray(c.models) && c.models.length ? c.models : (c.startedModel ? [c.startedModel] : []);
-    const badges = ms.map((m, idx) => `<span class="ci-m${idx === 0 ? ' start' : ''}" title="${idx === 0 ? 'Started with ' : 'Also used '}${esc(m)}">${esc(m)}</span>`).join('');
+    const last = getChatLastModel(c);
+    const all = Array.isArray(c.models) && c.models.length ? c.models : (c.startedModel ? [c.startedModel] : []);
+    const ordered = last ? [last, ...all.filter(m => m !== last)] : all;
+    const badges = ordered.map(m => {
+      const isLast = (m === last);
+      const tip = isLast ? ('Last used: ' + m) : (m === c.startedModel ? ('Started with: ' + m) : ('Also used: ' + m));
+      return `<span class="ci-m${isLast ? ' last' : ''}" title="${esc(tip)}">${esc(m)}</span>`;
+    }).join('');
     const cnt = Array.isArray(c.messages) ? c.messages.length : 0;
     return `<div class="${cls}" onclick="openChat('${esc(c.id)}')">`
       + `<div class="ci-top"><span class="ci-title" title="${esc(c.title)}">${esc(c.title)}</span>`
@@ -1531,18 +1730,46 @@ function renderChatList(){
       + `</div>`;
   }).join('');
 }
+function switchToChatModel(chatId){
+  const c = chats.find(x => x.id === chatId);
+  if(!c || isBusy || isGenerating) return;
+  const r = resolveModelRef(c.lastModelRef, getChatLastModel(c));
+  if(!r){ openModelBrowser(); return; }
+  if(r.kind === 'preset') loadPreset(r.id, {assignToChat:false});
+  else loadLocal(r.file, {assignToChat:false});
+}
 function updateChatModelBar(){
   const bar = document.getElementById('chat-model-bar');
   if(!bar) return;
-  const c = chats.find(x => x.id === activeChatId);
-  if(!c || !c.startedModel){ bar.style.display = 'none'; return; }
-  const cur = activeModelName || '';
-  if(cur && cur !== c.startedModel){
-    bar.style.display = 'block';
-    bar.innerHTML = `Started with <strong>${esc(c.startedModel)}</strong> &middot; Active: <strong>${esc(cur)}</strong> &mdash; continuing with ${esc(cur)} (or switch anytime via Models).`;
-  } else {
-    bar.style.display = 'none';
+  bar.className = '';
+  if(lastDlState && lastDlState.busy){
+    bar.className = 'busy';
+    bar.style.display = 'flex';
+    const pct = lastDlState.phase === 'downloading' ? ` (${(lastDlState.percent||0).toFixed(0)}%)` : '';
+    bar.innerHTML = `<span>${esc(lastDlState.message || 'Switching model...')}${pct}</span>`;
+    return;
   }
+  const c = chats.find(x => x.id === activeChatId);
+  const last = getChatLastModel(c);
+  if(!c || !last){ bar.style.display = 'none'; return; }
+  const ref = resolveModelRef(c.lastModelRef, last);
+  if(isRefActive(ref || c.lastModelRef, last)){
+    bar.style.display = 'none';
+    return;
+  }
+  const dis = (isBusy || isGenerating) ? 'disabled' : '';
+  const cur = activeModelName || 'none';
+  let actBtn = '';
+  if(ref){
+    const lbl = ref.downloaded ? ('Switch to ' + last) : ('Download ' + last);
+    actBtn = `<button type="button" class="bar-btn" ${dis} onclick="switchToChatModel('${esc(c.id)}')">${esc(lbl)}</button>`;
+  } else {
+    actBtn = `<button type="button" class="bar-btn sec" ${dis} onclick="openModelBrowser()">Find Model</button>`;
+  }
+  bar.style.display = 'flex';
+  bar.innerHTML = `<span>Last used: <strong>${esc(last)}</strong> &middot; Active: <strong>${esc(cur)}</strong></span>`
+    + actBtn
+    + `<button type="button" class="bar-btn sec" ${dis} onclick="openModelBrowser()">Change Model</button>`;
 }
 async function openChat(id){
   if(isGenerating) return;
@@ -1581,6 +1808,13 @@ async function openChat(id){
   updateChatModelBar();
   if(window.innerWidth <= 860) document.getElementById('sidebar').classList.add('hidden');
   await fetch('/api/reset', {method:'POST'}).catch(() => {});
+  if(getSettings().autosw && !isBusy && !isGenerating){
+    const last = getChatLastModel(c);
+    const ref = resolveModelRef(c.lastModelRef, last);
+    if(ref && ref.downloaded && !isRefActive(ref, last)){
+      switchToChatModel(c.id);
+    }
+  }
 }
 async function deleteChat(id, ev){
   if(ev) ev.stopPropagation();
@@ -1662,7 +1896,17 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
 
     if (engine.is_loaded()) {
         std::lock_guard<std::mutex> lock(dl.mu);
-        dl.active_model = std::filesystem::path(engine.model_name()).filename().string();
+        const std::string fname = std::filesystem::path(engine.model_name()).filename().string();
+        dl.active_model_file = fname;
+        dl.active_model = fname;
+        dl.active_preset_id.clear();
+        for (const auto& p : get_presets()) {
+            if (std::filesystem::path(p.main_file).filename().string() == fname) {
+                dl.active_preset_id = p.id;
+                dl.active_model = p.name;
+                break;
+            }
+        }
         dl.status = "Ready: " + dl.active_model;
         dl.message = dl.status;
     }
@@ -1687,7 +1931,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.7.1\""
+            os << "{\"version\":\"3.8.0\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"numa_nodes\":" << hw.numa_nodes
                << ",\"ram_mb\":" << hw.total_ram_mb
@@ -1713,6 +1957,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                << ",\"offload_detail\":\"" << json_escape(hw.offload_detail) << "\""
                << ",\"warning\":\"" << json_escape(hw.warning) << "\""
                << ",\"active_model\":\"" << json_escape(dl.active_model) << "\""
+               << ",\"active_preset_id\":\"" << json_escape(dl.active_preset_id) << "\""
+               << ",\"active_model_file\":\"" << json_escape(dl.active_model_file) << "\""
                << ",\"status\":\"" << json_escape(dl.status) << "\""
                << ",\"summary\":\"" << json_escape(hw.summary) << "\""
                << ",\"download\":{"
@@ -1938,7 +2184,11 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         const std::string mode_param = req.get_param_value("mode");
         ComputeMode req_mode = ComputeMode::HYBRID_AUTO;
         if (!mode_param.empty() && parse_compute_mode(mode_param, req_mode)) {
-            engine.set_hardware(make_mode_hw(req_mode));
+            auto nhw = make_mode_hw(req_mode);
+            if (req_mode != ComputeMode::CPU_ONLY && !nhw.gpu_available) {
+                nhw = make_mode_hw(ComputeMode::CPU_ONLY);
+            }
+            engine.set_hardware(nhw);
         }
         const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
         const ModelPreset preset = *selected;
@@ -1982,12 +2232,17 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 dl.busy = false;
                 dl.phase = "ready";
                 dl.active_model = preset.name;
+                dl.active_preset_id = preset.id;
+                dl.active_model_file = std::filesystem::path(preset.main_file).filename().string();
                 dl.message = "Model loaded and ready!";
                 dl.status = "Active: " + preset.name;
             } else {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "error";
+                dl.active_model.clear();
+                dl.active_preset_id.clear();
+                dl.active_model_file.clear();
                 const std::string err = engine.last_error();
                 dl.message = err.empty() ? "Failed to load model into RAM (check available memory)." : err;
                 dl.status = dl.message;
@@ -2038,7 +2293,11 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         const std::string mode_param = req.get_param_value("mode");
         ComputeMode req_mode = ComputeMode::HYBRID_AUTO;
         if (!mode_param.empty() && parse_compute_mode(mode_param, req_mode)) {
-            engine.set_hardware(make_mode_hw(req_mode));
+            auto nhw = make_mode_hw(req_mode);
+            if (req_mode != ComputeMode::CPU_ONLY && !nhw.gpu_available) {
+                nhw = make_mode_hw(ComputeMode::CPU_ONLY);
+            }
+            engine.set_hardware(nhw);
         }
         worker = std::thread([&engine, &dl, full_path, file, kv_q4]() {
             if (engine.load(full_path, "", engine.hardware(), 0, true, kv_q4)) {
@@ -2046,12 +2305,17 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 dl.busy = false;
                 dl.phase = "ready";
                 dl.active_model = file;
+                dl.active_preset_id.clear();
+                dl.active_model_file = file;
                 dl.message = "Model loaded and ready!";
                 dl.status = "Active: " + file;
             } else {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "error";
+                dl.active_model.clear();
+                dl.active_preset_id.clear();
+                dl.active_model_file.clear();
                 const std::string err = engine.last_error();
                 dl.message = err.empty() ? "Failed to load local model into RAM." : err;
                 dl.status = dl.message;
@@ -2097,6 +2361,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 engine.unload();
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.active_model.clear();
+                dl.active_preset_id.clear();
+                dl.active_model_file.clear();
                 dl.phase = "idle";
                 dl.status = "Model deleted. Select a model preset.";
             }
@@ -2131,6 +2397,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 engine.unload();
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.active_model.clear();
+                dl.active_preset_id.clear();
+                dl.active_model_file.clear();
                 dl.phase = "idle";
                 dl.status = "Model deleted. Select a model preset.";
             }
@@ -2288,7 +2556,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.7.1 ready!\n";
+    std::cout << "  pcore-infer v3.8.0 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

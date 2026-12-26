@@ -1,0 +1,357 @@
+{
+  "start_utc": "2026-12-26T13:57:43.800570+00:00",
+  "model": "Qwen3-30B-A3B-Q4_K_M.gguf",
+  "draft": "Qwen3-0.6B-Q4_K_M.gguf",
+  "exe_sha256": "61ef63b151d51cb9f5134f5a0e3707ac7e4d2aee9fc9ff4b43209db7673c2217",
+  "gpu": [
+    "NVIDIA GeForce RTX 4070 Ti",
+    "621.01",
+    12282,
+    1463
+  ],
+  "ctx": 2048,
+  "max_tokens": 64,
+  "prompts": {
+    "text": "Explain how CPU cache and memory bandwidth affect local language model inference. Give three examples.",
+    "code": "Write a Python function that merges two sorted lists of integers, preserving duplicates. Return code and explain the time complexity."
+  },
+  "warmup_tokens": 12,
+  "runs": [
+    {
+      "pair": 1,
+      "task": "text",
+      "mode": "hybrid",
+      "order": "HC",
+      "tps": 4.392573619412335,
+      "ttft_ms": 287.06899999815505,
+      "stream_last_content_ms": 14629.458099996555,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 4.46,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 79,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11226 MB free"
+    },
+    {
+      "pair": 1,
+      "task": "text",
+      "mode": "cpu",
+      "order": "HC",
+      "tps": 7.570596715630736,
+      "ttft_ms": 845.1311999961035,
+      "stream_last_content_ms": 9166.80020000058,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 7.69,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 80,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 2,
+      "task": "code",
+      "mode": "cpu",
+      "order": "CH",
+      "tps": 2.4700423365649136,
+      "ttft_ms": 531.6061000048649,
+      "stream_last_content_ms": 26037.241800004267,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 2.51,
+        "ram_passes": 19,
+        "draft_hits": 44,
+        "draft_proposed": 78,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 2,
+      "task": "code",
+      "mode": "hybrid",
+      "order": "CH",
+      "tps": 11.300612618768788,
+      "ttft_ms": 388.7983000022359,
+      "stream_last_content_ms": 5963.717300001008,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 11.48,
+        "ram_passes": 18,
+        "draft_hits": 45,
+        "draft_proposed": 86,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    },
+    {
+      "pair": 3,
+      "task": "text",
+      "mode": "cpu",
+      "order": "CH",
+      "tps": 5.631868566563592,
+      "ttft_ms": 538.5534000015468,
+      "stream_last_content_ms": 11724.89399999904,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 5.72,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 80,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 3,
+      "task": "text",
+      "mode": "hybrid",
+      "order": "CH",
+      "tps": 4.420501449336269,
+      "ttft_ms": 268.4810000064317,
+      "stream_last_content_ms": 14520.257800002582,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 4.49,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 79,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    },
+    {
+      "pair": 4,
+      "task": "code",
+      "mode": "hybrid",
+      "order": "HC",
+      "tps": 7.0047498430366,
+      "ttft_ms": 319.53219999559224,
+      "stream_last_content_ms": 9313.429399997403,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 7.12,
+        "ram_passes": 18,
+        "draft_hits": 45,
+        "draft_proposed": 86,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    },
+    {
+      "pair": 4,
+      "task": "code",
+      "mode": "cpu",
+      "order": "HC",
+      "tps": 6.448476823714259,
+      "ttft_ms": 598.6726000046474,
+      "stream_last_content_ms": 10368.421600003785,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 6.55,
+        "ram_passes": 19,
+        "draft_hits": 44,
+        "draft_proposed": 78,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 5,
+      "task": "code",
+      "mode": "cpu",
+      "order": "CH",
+      "tps": 3.0844389092538296,
+      "ttft_ms": 915.5240000036429,
+      "stream_last_content_ms": 21340.632699997514,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 3.13,
+        "ram_passes": 19,
+        "draft_hits": 44,
+        "draft_proposed": 78,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 5,
+      "task": "code",
+      "mode": "hybrid",
+      "order": "CH",
+      "tps": 22.051537102361348,
+      "ttft_ms": 319.5614999931422,
+      "stream_last_content_ms": 3176.5051999973366,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 22.4,
+        "ram_passes": 18,
+        "draft_hits": 45,
+        "draft_proposed": 86,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    },
+    {
+      "pair": 6,
+      "task": "text",
+      "mode": "hybrid",
+      "order": "HC",
+      "tps": 8.575867603847769,
+      "ttft_ms": 323.453500001051,
+      "stream_last_content_ms": 7669.649000003119,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 8.71,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 79,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    },
+    {
+      "pair": 6,
+      "task": "text",
+      "mode": "cpu",
+      "order": "HC",
+      "tps": 2.6326674354866038,
+      "ttft_ms": 682.5957000037306,
+      "stream_last_content_ms": 24612.69760000141,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 2.67,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 80,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 7,
+      "task": "code",
+      "mode": "hybrid",
+      "order": "HC",
+      "tps": 8.213820078228729,
+      "ttft_ms": 477.47530000197,
+      "stream_last_content_ms": 8147.475300000224,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 8.34,
+        "ram_passes": 18,
+        "draft_hits": 45,
+        "draft_proposed": 86,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    },
+    {
+      "pair": 7,
+      "task": "code",
+      "mode": "cpu",
+      "order": "HC",
+      "tps": 2.7757943698935046,
+      "ttft_ms": 692.545699996117,
+      "stream_last_content_ms": 23388.751399994362,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 2.82,
+        "ram_passes": 19,
+        "draft_hits": 44,
+        "draft_proposed": 78,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 8,
+      "task": "text",
+      "mode": "cpu",
+      "order": "CH",
+      "tps": 6.714738509959148,
+      "ttft_ms": 1034.9552999978187,
+      "stream_last_content_ms": 10417.3013000036,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 6.82,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 80,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "cpu"
+      },
+      "plan": "All layers on 8 pinned P-Cores (2-stage drafting on CPU)"
+    },
+    {
+      "pair": 8,
+      "task": "text",
+      "mode": "hybrid",
+      "order": "CH",
+      "tps": 27.885558905561513,
+      "ttft_ms": 655.4178000005777,
+      "stream_last_content_ms": 2914.6517000044696,
+      "stats": {
+        "tokens": 64,
+        "tok_per_sec": 28.33,
+        "ram_passes": 16,
+        "draft_hits": 48,
+        "draft_proposed": 79,
+        "auto_paused": false,
+        "cancelled": false,
+        "quality": "balanced",
+        "compute_mode": "hybrid"
+      },
+      "plan": "Hybrid plan: main all 48/48 layers on GPU, draft on GPU, MoE experts on CPU, KV 102 MB, 1200 MB VRAM reserve, 11022 MB free"
+    }
+  ]
+}

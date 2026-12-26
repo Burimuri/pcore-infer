@@ -132,9 +132,24 @@ Full OpenAI API compatibility is not claimed. The web presets download models fr
 | [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (compute & quality switches, saved chats sidebar, Markdown, model-agnostic reasoning folding, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
 | [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2/NEON kernels, transformer, and tiled prompt prefill |
 
-CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default), CUDA (`PCORE_ENABLE_CUDA`, disabled by default), and AVX-512 (`PCORE_ENABLE_AVX512`, disabled by default for full AVX2 compatibility), which require the corresponding SDKs, drivers, or CPU instruction sets. The tests and benchmarks below cover **Windows x64 CPU only**, not GPU performance or other operating systems.
+CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default), CUDA (`PCORE_ENABLE_CUDA`, disabled by default), and AVX-512 (`PCORE_ENABLE_AVX512`, disabled by default for full AVX2 compatibility), which require the corresponding SDKs, drivers, or CPU instruction sets. The measurements below cover Windows x64, with a Vulkan Hybrid comparison and separate CPU-only drafting benchmarks.
 
 ## Benchmarks and Reproduction
+
+### Vulkan Hybrid vs CPU: Qwen3-30B-A3B on an RTX 4070 Ti
+
+**Hybrid delivered the first visible output sooner in all 8 paired comparisons:** median **322 ms** versus **688 ms** on CPU. The advantage did not always last through the full 64-token response.
+
+| Fixed prompt | Hybrid: time to 64 tokens | CPU: time to 64 tokens | Hybrid finished first |
+| --- | ---: | ---: | ---: |
+| Merge two sorted lists in Python | 7.1 s | 22.4 s | 4/4 pairs |
+| Explain CPU cache and memory bandwidth | 11.1 s | 11.1 s | 2/4 pairs |
+
+**Setup:** [v3.7.0 Windows Vulkan binary](https://github.com/Burimuri/pcore-infer/releases/tag/v3.7.0), i9-14900KF, RTX 4070 Ti (12 GB, driver 621.01), Qwen3-30B-A3B + Qwen3-0.6B draft (both `Q4_K_M`), 2,048-token context. Both modes used the same binary and default drafting policy. Hybrid kept the MoE expert tensors on the CPU and placed the draft on the GPU; CPU-only used 8 pinned P-cores.
+
+**Method:** Four pairs per prompt, with each mode going first twice per prompt. Before each timed request, the mode was warmed up with a separate 12-token request and the chat cache was reset. Times are medians measured at the local streaming client, from request start to first or last visible content; model loading is excluded. All 16 runs generated 64 tokens. This supports Hybrid for lower first-output latency on this setup, not a general speedup across prompts or GPUs. [Exact prompts, run order, offload plans and per-run timings (JSON)](benchmarks/v3.7.0-rtx4070ti-moe.json).
+
+### CPU-only benchmark setup
 
 Intel Core i9-14900KF (8 P-cores pinned, `draft_threads=4`), 63.8 GB DDR5 RAM, Windows 11 Pro (`10.0.26300`), CPU-only Release build with Clang 20.1.7 (`-DGGML_NATIVE=ON`, `-DGGML_OPENMP=OFF`).
 

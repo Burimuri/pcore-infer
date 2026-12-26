@@ -26,5 +26,7 @@ models/
 .DS_Store
 Thumbs.db
 
-# Local benchmark reports
+# Local benchmark reports & chat history
 benchmark-results.md
+chats.json
+chats.json.tmp

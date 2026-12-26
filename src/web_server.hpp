@@ -759,17 +759,38 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.3 — Local AI</title>
+<title>pcore-infer v3.5 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
-  header{padding:11px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  header{padding:11px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;z-index:30}
   .hdr-left,.hdr-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .badge{font-size:12px;background:#238636;color:#fff;padding:4px 10px;border-radius:12px}
   .badge-dim{font-size:12px;background:#21262d;border:1px solid #30363d;color:#c9d1d9;padding:3px 9px;border-radius:12px}
   .badge-info{font-size:11px;background:#1f2d3d;border:1px solid #2c4d75;color:#79c0ff;padding:3px 9px;border-radius:12px}
   .btn-sec{background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px}
   .btn-sec:hover{background:#30363d}
+  #app{flex:1;display:flex;min-height:0;overflow:hidden}
+  #sidebar{width:270px;background:#161b22;border-right:1px solid #30363d;display:flex;flex-direction:column;flex-shrink:0;overflow:hidden}
+  #sidebar.hidden{display:none}
+  .sb-hdr{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid #30363d;gap:8px}
+  .sb-hdr strong{font-size:13px}
+  #chat-list{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px}
+  .sb-empty{font-size:12px;color:#8b949e;padding:16px 8px;text-align:center}
+  .ci{padding:9px 10px;border-radius:8px;border:1px solid #30363d;background:#0d1117;cursor:pointer}
+  .ci:hover{border-color:#58a6ff}
+  .ci.active{border-color:#1f6feb;background:#13233a}
+  .ci-top{display:flex;justify-content:space-between;align-items:flex-start;gap:6px}
+  .ci-title{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+  .ci-del{background:transparent;border:none;color:#8b949e;cursor:pointer;font-size:14px;line-height:1;padding:0 3px;border-radius:4px}
+  .ci-del:hover{color:#ff7b72;background:#3d1a1e}
+  .ci-models{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+  .ci-m{font-size:10px;background:#1f2d3d;border:1px solid #2c4d75;color:#79c0ff;padding:1px 6px;border-radius:999px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ci-m.start{background:#122d1b;border-color:#238636;color:#3fb950}
+  .ci-meta{font-size:10px;color:#8b949e;margin-top:4px}
+  #main-pane{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+  #chat-model-bar{display:none;font-size:12px;color:#c9d1d9;background:#1f2d3d;border-bottom:1px solid #2c4d75;padding:7px 16px;text-align:center}
+  .msg-model{font-size:11px;color:#79c0ff;margin-bottom:5px;font-weight:600}
   .panel{padding:18px 20px;max-width:960px;width:calc(100% - 32px);margin:14px auto 0;background:#161b22;border:1px solid #30363d;border-radius:12px;display:none}
   #setup{max-height:72vh;overflow-y:auto}
   .setup-hdr{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
@@ -838,6 +859,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   .seg button.on{background:#1f6feb;color:#fff}
   .seg button:disabled{opacity:.4;cursor:not-allowed}
   form .seg{align-self:center;flex-shrink:0}
+  @media(max-width:860px){#sidebar{position:fixed;top:52px;bottom:0;left:0;z-index:20;box-shadow:0 0 24px rgba(0,0,0,.6)}}
 </style>
 </head>
 )HTML";
@@ -845,7 +867,8 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
-    <strong>&#9889; pcore-infer v3.4</strong>
+    <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
+    <strong>&#9889; pcore-infer v3.5</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
@@ -856,15 +879,24 @@ static const char* kChatHtmlBody = R"HTML(<body>
       <button type="button" data-v="gpu" onclick="setMode('gpu')">GPU Only</button>
       <button type="button" data-v="cpu" onclick="setMode('cpu')">CPU Only</button>
     </div>
-    <button class="btn-sec" onclick="newChat()">+ New Chat</button>
-    <button class="btn-sec" onclick="toggleSettings()">Settings</button>
-    <button class="btn-sec" onclick="toggleSetup()">Models</button>
+    <button class="btn-sec" type="button" onclick="newChat()">+ New Chat</button>
+    <button class="btn-sec" type="button" onclick="toggleSettings()">Settings</button>
+    <button class="btn-sec" type="button" onclick="toggleSetup()">Models</button>
   </div>
 </header>
+<div id="app">
+<aside id="sidebar">
+  <div class="sb-hdr">
+    <strong>Saved Chats</strong>
+    <button class="btn-sec" type="button" style="padding:3px 8px;font-size:12px" onclick="newChat()">+ New</button>
+  </div>
+  <div id="chat-list"><div class="sb-empty">No saved chats yet.</div></div>
+</aside>
+<main id="main-pane">
 <div id="settings" class="panel">
   <div class="setup-hdr">
     <h3>Generation Settings</h3>
-    <button class="btn-sec" onclick="toggleSettings()">Close</button>
+    <button class="btn-sec" type="button" onclick="toggleSettings()">Close</button>
   </div>
   <div class="s-grid">
     <label class="s-field full">System Prompt
@@ -922,8 +954,11 @@ static const char* kChatHtmlBody = R"HTML(<body>
   <p id="dl-status" style="color:#58a6ff;font-size:13px;margin:0 0 12px 0"></p>
   <div id="presets"></div>
 </div>
+<div id="chat-model-bar"></div>
 <div id="chat"></div>
 <form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><div class="seg" id="q-seg" title="Speed / Quality"><button type="button" data-v="fast" onclick="setQuality('fast')">Fast</button><button type="button" data-v="balanced" onclick="setQuality('balanced')">Balanced</button><button type="button" data-v="max" onclick="setQuality('max')">Max Quality</button></div><button class="send" id="send-btn" type="submit">Send</button></form>
+</main>
+</div>
 )HTML";
 
 static const char* kChatHtmlScript1 = R"HTML(<script>
@@ -1040,6 +1075,9 @@ function renderBlocks(text){
 }
 function renderMarkdown(full){
   let html = '', src = String(full || '');
+  src = src.split('<|channel>thought\n').join('<think>')
+           .split('<|channel>thought').join('<think>')
+           .split('<channel|>').join('</think>');
   while(src.includes('<think>')){
     const s = src.indexOf('<think>');
     if(s > 0) html += renderBlocks(src.slice(0, s));
@@ -1140,8 +1178,10 @@ function updateProgress(dl){
 
 async function refreshInfo(){
   const d = await fetch('/api/info').then(r => r.json());
+  activeModelName = d.loaded ? (d.active_model || 'Local model') : '';
   applyHw(d);
-  document.getElementById('active-model').textContent = d.loaded ? ('Active: ' + (d.active_model || 'Local model')) : 'No model loaded';
+  document.getElementById('active-model').textContent = d.loaded ? ('Active: ' + activeModelName) : 'No model loaded';
+  updateChatModelBar();
   const db = document.getElementById('draft-badge');
   if(d.loaded){
     db.style.display = 'inline-block';
@@ -1167,7 +1207,7 @@ async function refreshInfo(){
 
 function toggleSetup(){ setup.style.display = (setup.style.display === 'block') ? 'none' : 'block'; if(setup.style.display==='block') settingsEl.style.display='none'; }
 function toggleSettings(){ settingsEl.style.display = (settingsEl.style.display === 'block') ? 'none' : 'block'; if(settingsEl.style.display==='block') setup.style.display='none'; }
-async function newChat(){ history = []; chat.innerHTML = ''; await fetch('/api/reset', {method:'POST'}); }
+async function newChat(){ await startNewChat(); }
 async function loadPreset(id){
   if(isBusy) return;
   const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
@@ -1214,19 +1254,31 @@ document.getElementById('f').onsubmit = async (e) => {
   if(!q) return;
   inp.value = '';
   const cfg = getSettings();
-  history.push({role:'user', content:q});
+  const usedModel = activeModelName || 'Local model';
+  const cur = ensureActiveChat(q, usedModel);
+  const userMsg = {role:'user', content:q};
+  history.push(userMsg);
+  cur.messages.push(userMsg);
+  cur.updatedAt = Date.now();
+  saveChats();
+  renderChatList();
   chat.insertAdjacentHTML('beforeend', `<div class="msg user">${esc(q)}</div>`);
   const bot = document.createElement('div');
   bot.className = 'msg bot';
+  const mdlEl = document.createElement('div');
+  mdlEl.className = 'msg-model';
+  mdlEl.textContent = usedModel;
   const bodyEl = document.createElement('div');
   bodyEl.className = 'msg-body';
   const statsEl = document.createElement('div');
   statsEl.className = 'stats';
+  bot.appendChild(mdlEl);
   bot.appendChild(bodyEl);
   bot.appendChild(statsEl);
   chat.appendChild(bot);
 
-  const reqMsgs = cfg.sys ? [{role:'system', content:cfg.sys}, ...history] : history;
+  const apiMsgs = history.map(m => ({role:m.role, content:m.content}));
+  const reqMsgs = cfg.sys ? [{role:'system', content:cfg.sys}, ...apiMsgs] : apiMsgs;
   abortCtrl = new AbortController();
   setGenState(true);
   const t0 = performance.now();
@@ -1271,18 +1323,32 @@ document.getElementById('f').onsubmit = async (e) => {
       }
     }
   } catch (err) {
-    if(err && err.name !== 'AbortError') bodyEl.textContent = full || ('Error: ' + err);
+    if(err && err.name !== 'AbortError'){
+      if(full) bodyEl.innerHTML = renderMarkdown(full);
+      else bodyEl.textContent = 'Error: ' + err;
+    }
   }
   setGenState(false); abortCtrl = null;
-  if(full) history.push({role:'assistant', content:full});
   const sec = (performance.now() - t0) / 1000;
+  let statsHtml = '';
   if(srvStats){
     const tps = (srvStats.tok_per_sec || (toks / Math.max(sec, 0.01))).toFixed(1);
     const hits = `${srvStats.draft_hits||0}/${srvStats.draft_proposed||0} draft hits`;
     const note = srvStats.auto_paused ? ' · Auto N-gram' : (srvStats.cancelled ? ' · Stopped' : '');
-    statsEl.innerHTML = `&#9889; ${tps} tok/s &middot; ${srvStats.tokens||toks} tokens &middot; ${hits}${note}`;
+    statsHtml = `&#9889; ${tps} tok/s &middot; ${srvStats.tokens||toks} tokens &middot; ${hits}${note}`;
   } else {
-    statsEl.innerHTML = `&#9889; ${(toks / Math.max(sec, 0.01)).toFixed(1)} tok/s &middot; ${toks} tokens in ${sec.toFixed(1)}s`;
+    statsHtml = `&#9889; ${(toks / Math.max(sec, 0.01)).toFixed(1)} tok/s &middot; ${toks} tokens in ${sec.toFixed(1)}s`;
+  }
+  statsEl.innerHTML = statsHtml;
+  if(full){
+    const botMsg = {role:'assistant', content:full, model:usedModel, stats:statsHtml};
+    history.push(botMsg);
+    cur.messages.push(botMsg);
+    recordChatModel(cur, usedModel);
+    cur.updatedAt = Date.now();
+    saveChats();
+    renderChatList();
+    updateChatModelBar();
   }
   refreshInfo();
 };
@@ -1296,6 +1362,7 @@ let curQuality = localStorage.getItem(Q_KEY) || 'balanced';
 if(!['hybrid','gpu','cpu'].includes(curMode)) curMode = 'hybrid';
 if(!['fast','balanced','max'].includes(curQuality)) curQuality = 'balanced';
 let modeSynced = false;
+let srvMode = 'cpu';
 
 function modeParam(){ return '&mode=' + encodeURIComponent(curMode); }
 function paintSeg(id, val){
@@ -1311,10 +1378,12 @@ function setQuality(q){
   paintSeg('q-seg', q);
 }
 async function setMode(m){
-  if(isBusy || isGenerating || m === curMode) return;
+  if(isBusy || isGenerating) return;
+  if(m === curMode && m === srvMode) return;
   const r = await fetch('/api/set_mode?mode=' + encodeURIComponent(m), {method:'POST'}).then(x => x.json()).catch(() => ({ok:false, message:'Failed to change compute mode.'}));
   if(r.ok){
     curMode = m;
+    srvMode = m;
     localStorage.setItem(MODE_KEY, m);
     paintSeg('mode-seg', m);
   }
@@ -1326,19 +1395,21 @@ function applyHw(d){
   const seg = document.getElementById('mode-seg');
   if(seg){
     const tip = !d.build_gpu_backend
-      ? 'This build is CPU-only (no GPU backend compiled in).'
+      ? 'This build is CPU-only. Use pcore-infer-windows-x64-vulkan.zip for Hybrid / GPU modes.'
       : ('No GPU detected by the ' + d.build_gpu_backend + ' backend.');
     for(const b of seg.querySelectorAll('button')){
       if(b.dataset.v === 'cpu'){
         b.disabled = false;
-        b.title = 'Run all layers on pinned P-Cores';
+        b.title = 'Run all layers on pinned P-Cores (you can switch back anytime)';
       } else {
         b.disabled = !d.gpu_available;
-        b.title = d.gpu_available ? (b.dataset.v === 'hybrid' ? 'Dynamic VRAM offload + P-Cores' : 'Full GPU offload') : tip;
+        b.title = d.gpu_available
+          ? (b.dataset.v === 'hybrid' ? 'Dynamic VRAM offload + P-Cores' : 'Full GPU offload')
+          : tip;
       }
     }
   }
-  const srvMode = d.requested_mode || d.compute_mode || 'cpu';
+  srvMode = d.requested_mode || d.compute_mode || 'cpu';
   if(!modeSynced){
     modeSynced = true;
     const want = (!d.gpu_available && curMode !== 'cpu') ? 'cpu' : curMode;
@@ -1349,6 +1420,7 @@ function applyHw(d){
       fetch('/api/set_mode?mode=' + encodeURIComponent(want), {method:'POST'}).then(x => x.json()).then(r => {
         if(r.ok){
           curMode = want;
+          srvMode = want;
           localStorage.setItem(MODE_KEY, curMode);
           paintSeg('mode-seg', curMode);
         }
@@ -1370,18 +1442,169 @@ function applyHw(d){
 }
 paintSeg('q-seg', curQuality);
 paintSeg('mode-seg', curMode);
+</script>)HTML";
+
+static const char* kChatHtmlScript4 = R"HTML(<script>
+const CHATS_KEY = 'pcore_chats_v1';
+let chats = [];
+let activeChatId = null;
+let activeModelName = '';
+
+function toggleSidebar(){
+  document.getElementById('sidebar').classList.toggle('hidden');
+}
+function fmtChatTime(ts){
+  if(!ts) return '';
+  const d = new Date(ts);
+  const pad = n => String(n).padStart(2, '0');
+  return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function recordChatModel(c, name){
+  if(!c || !name) return;
+  if(!c.startedModel) c.startedModel = name;
+  if(!Array.isArray(c.models)) c.models = [];
+  if(!c.models.includes(name)) c.models.push(name);
+}
+function ensureActiveChat(firstText, modelName){
+  let c = chats.find(x => x.id === activeChatId);
+  if(c) return c;
+  const id = 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+  const title = String(firstText || 'New chat').replace(/\s+/g, ' ').trim().slice(0, 48) || 'New chat';
+  c = {
+    id, title,
+    startedModel: modelName || '',
+    models: modelName ? [modelName] : [],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    messages: []
+  };
+  chats.unshift(c);
+  activeChatId = id;
+  return c;
+}
+function saveChats(){
+  const payload = JSON.stringify(chats.slice(0, 100));
+  try { localStorage.setItem(CHATS_KEY, payload); } catch {}
+  fetch('/api/chats', {method:'POST', headers:{'Content-Type':'application/json'}, body:payload}).catch(() => {});
+}
+async function loadChats(){
+  let local = [];
+  try { const p = JSON.parse(localStorage.getItem(CHATS_KEY) || '[]'); if(Array.isArray(p)) local = p; } catch {}
+  let server = [];
+  try { const r = await fetch('/api/chats'); if(r.ok){ const p = await r.json(); if(Array.isArray(p)) server = p; } } catch {}
+  const map = new Map();
+  for(const c of [...local, ...server]){
+    if(!c || !c.id || !Array.isArray(c.messages)) continue;
+    const prev = map.get(c.id);
+    if(!prev || (c.updatedAt || 0) >= (prev.updatedAt || 0)) map.set(c.id, c);
+  }
+  chats = Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  renderChatList();
+}
+function renderChatList(){
+  const el = document.getElementById('chat-list');
+  if(!el) return;
+  if(!chats.length){
+    el.innerHTML = '<div class="sb-empty">No saved chats yet.</div>';
+    return;
+  }
+  el.innerHTML = chats.map(c => {
+    const cls = c.id === activeChatId ? 'ci active' : 'ci';
+    const ms = Array.isArray(c.models) && c.models.length ? c.models : (c.startedModel ? [c.startedModel] : []);
+    const badges = ms.map((m, idx) => `<span class="ci-m${idx === 0 ? ' start' : ''}" title="${idx === 0 ? 'Started with ' : 'Also used '}${esc(m)}">${esc(m)}</span>`).join('');
+    const cnt = Array.isArray(c.messages) ? c.messages.length : 0;
+    return `<div class="${cls}" onclick="openChat('${esc(c.id)}')">`
+      + `<div class="ci-top"><span class="ci-title" title="${esc(c.title)}">${esc(c.title)}</span>`
+      + `<button class="ci-del" type="button" title="Delete chat" onclick="deleteChat('${esc(c.id)}',event)">&times;</button></div>`
+      + (badges ? `<div class="ci-models">${badges}</div>` : '')
+      + `<div class="ci-meta">${cnt} msg${cnt === 1 ? '' : 's'} &middot; ${fmtChatTime(c.updatedAt || c.createdAt)}</div>`
+      + `</div>`;
+  }).join('');
+}
+function updateChatModelBar(){
+  const bar = document.getElementById('chat-model-bar');
+  if(!bar) return;
+  const c = chats.find(x => x.id === activeChatId);
+  if(!c || !c.startedModel){ bar.style.display = 'none'; return; }
+  const cur = activeModelName || '';
+  if(cur && cur !== c.startedModel){
+    bar.style.display = 'block';
+    bar.innerHTML = `Started with <strong>${esc(c.startedModel)}</strong> &middot; Active: <strong>${esc(cur)}</strong> &mdash; continuing with ${esc(cur)} (or switch anytime via Models).`;
+  } else {
+    bar.style.display = 'none';
+  }
+}
+async function openChat(id){
+  if(isGenerating) return;
+  const c = chats.find(x => x.id === id);
+  if(!c) return;
+  activeChatId = c.id;
+  history = c.messages.slice();
+  chat.innerHTML = '';
+  for(const m of history){
+    if(m.role === 'user'){
+      chat.insertAdjacentHTML('beforeend', `<div class="msg user">${esc(m.content || '')}</div>`);
+    } else {
+      const bot = document.createElement('div');
+      bot.className = 'msg bot';
+      if(m.model){
+        const me = document.createElement('div');
+        me.className = 'msg-model';
+        me.textContent = m.model;
+        bot.appendChild(me);
+      }
+      const be = document.createElement('div');
+      be.className = 'msg-body';
+      be.innerHTML = renderMarkdown(m.content || '');
+      bot.appendChild(be);
+      if(m.stats){
+        const se = document.createElement('div');
+        se.className = 'stats';
+        se.innerHTML = m.stats;
+        bot.appendChild(se);
+      }
+      chat.appendChild(bot);
+    }
+  }
+  chat.scrollTop = chat.scrollHeight;
+  renderChatList();
+  updateChatModelBar();
+  if(window.innerWidth <= 860) document.getElementById('sidebar').classList.add('hidden');
+  await fetch('/api/reset', {method:'POST'}).catch(() => {});
+}
+async function deleteChat(id, ev){
+  if(ev) ev.stopPropagation();
+  const c = chats.find(x => x.id === id);
+  if(!c || !confirm('Delete chat "' + c.title + '"?')) return;
+  chats = chats.filter(x => x.id !== id);
+  saveChats();
+  if(activeChatId === id) await startNewChat();
+  else renderChatList();
+}
+async function startNewChat(){
+  if(isGenerating) return;
+  activeChatId = null;
+  history = [];
+  chat.innerHTML = '';
+  updateChatModelBar();
+  renderChatList();
+  await fetch('/api/reset', {method:'POST'}).catch(() => {});
+}
+if(window.innerWidth <= 860) document.getElementById('sidebar').classList.add('hidden');
 loadSettings();
+loadChats();
 refreshInfo();
 </script></body></html>)HTML";
 
 inline std::string build_chat_html() {
     std::string html;
-    html.reserve(40960);
+    html.reserve(49152);
     html += kChatHtmlHead;
     html += kChatHtmlBody;
     html += kChatHtmlScript1;
     html += kChatHtmlScript2;
     html += kChatHtmlScript3;
+    html += kChatHtmlScript4;
     return html;
 }
 
@@ -1400,10 +1623,32 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         }
     }
 
+    auto make_mode_hw = [&](ComputeMode m) -> HardwareProfile {
+        HardwareProfile nhw = HardwareAuto::detect(m);
+        if (m == ComputeMode::CPU_ONLY) {
+            // Preserve GPU capability info so the UI never locks out switching back to Hybrid/GPU.
+            HardwareProfile prev = engine.hardware();
+            if (!prev.gpu_probed) {
+                HardwareAuto::probe_gpu(prev);
+            }
+            nhw.gpu_probed = prev.gpu_probed;
+            nhw.gpu_available = prev.gpu_available;
+            nhw.gpu_backend = prev.gpu_backend;
+            nhw.gpu_name = prev.gpu_name;
+            nhw.build_gpu_backend = prev.build_gpu_backend;
+            nhw.gpu_free_mb = prev.gpu_free_mb;
+            nhw.gpu_total_mb = prev.gpu_total_mb;
+            nhw.is_cuda = prev.is_cuda;
+        }
+        return nhw;
+    };
+
     httplib::Server svr;
     DownloadState dl;
     std::thread worker;
     std::mutex worker_mu;
+    std::mutex chats_mu;
+    const std::string chats_path = "chats.json";
 
     if (engine.is_loaded()) {
         std::lock_guard<std::mutex> lock(dl.mu);
@@ -1432,7 +1677,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.4\""
+            os << "{\"version\":\"3.5\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"ram_mb\":" << hw.total_ram_mb
                << ",\"loaded\":" << (engine.is_loaded() ? "true" : "false")
@@ -1523,6 +1768,63 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         res.set_content("{\"ok\":true}", "application/json");
     });
 
+    svr.Get("/api/chats", [&](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(chats_mu);
+        std::ifstream in(chats_path, std::ios::binary);
+        if (!in) {
+            res.set_content("[]", "application/json; charset=utf-8");
+            return;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string data = ss.str();
+        const size_t first = skip_json_ws(data, 0);
+        if (first >= data.size() || data[first] != '[') {
+            res.set_content("[]", "application/json; charset=utf-8");
+            return;
+        }
+        res.set_content(data, "application/json; charset=utf-8");
+    });
+
+    svr.Post("/api/chats", [&](const httplib::Request& req, httplib::Response& res) {
+        constexpr size_t kMaxChatsBytes = 16ULL * 1024ULL * 1024ULL;
+        if (req.body.size() > kMaxChatsBytes) {
+            res.status = 413;
+            res.set_content("{\"ok\":false,\"message\":\"Chat history too large.\"}", "application/json");
+            return;
+        }
+        const size_t first = skip_json_ws(req.body, 0);
+        if (first >= req.body.size() || req.body[first] != '[') {
+            res.status = 400;
+            res.set_content("{\"ok\":false,\"message\":\"Expected JSON array.\"}", "application/json");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(chats_mu);
+        const std::string tmp_path = chats_path + ".tmp";
+        {
+            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                res.status = 500;
+                res.set_content("{\"ok\":false,\"message\":\"Failed to write chat history.\"}", "application/json");
+                return;
+            }
+            out.write(req.body.data(), static_cast<std::streamsize>(req.body.size()));
+            if (!out.good()) {
+                res.status = 500;
+                res.set_content("{\"ok\":false,\"message\":\"Failed to flush chat history.\"}", "application/json");
+                return;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, chats_path, ec);
+        if (ec) {
+            std::filesystem::remove(chats_path, ec);
+            ec.clear();
+            std::filesystem::rename(tmp_path, chats_path, ec);
+        }
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
     svr.Post("/api/set_mode", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string mode_str = req.get_param_value("mode");
         ComputeMode m = ComputeMode::HYBRID_AUTO;
@@ -1542,7 +1844,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
             }
         }
 
-        auto nhw = HardwareAuto::detect(m);
+        auto nhw = make_mode_hw(m);
         if (m != ComputeMode::CPU_ONLY && !nhw.gpu_available) {
             res.set_content("{\"ok\":false,\"message\":\"No GPU available (CPU-only build or no GPU detected).\"}", "application/json");
             return;
@@ -1622,7 +1924,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         const std::string mode_param = req.get_param_value("mode");
         ComputeMode req_mode = ComputeMode::HYBRID_AUTO;
         if (!mode_param.empty() && parse_compute_mode(mode_param, req_mode)) {
-            engine.set_hardware(HardwareAuto::detect(req_mode));
+            engine.set_hardware(make_mode_hw(req_mode));
         }
         const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
         const ModelPreset preset = *selected;
@@ -1722,7 +2024,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         const std::string mode_param = req.get_param_value("mode");
         ComputeMode req_mode = ComputeMode::HYBRID_AUTO;
         if (!mode_param.empty() && parse_compute_mode(mode_param, req_mode)) {
-            engine.set_hardware(HardwareAuto::detect(req_mode));
+            engine.set_hardware(make_mode_hw(req_mode));
         }
         worker = std::thread([&engine, &dl, full_path, file, kv_q4]() {
             if (engine.load(full_path, "", engine.hardware(), 0, true, kv_q4)) {
@@ -1883,7 +2185,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         if (!cm_str.empty() && parse_compute_mode(cm_str, req_cm)) {
             const HardwareProfile cur_hw = engine.hardware();
             if (req_cm != cur_hw.requested_mode) {
-                const auto nhw = HardwareAuto::detect(req_cm);
+                const auto nhw = make_mode_hw(req_cm);
                 // Skip reload when effective mode is unchanged (e.g. hybrid vs cpu on a CPU-only host).
                 if (nhw.compute_mode != cur_hw.compute_mode &&
                     (req_cm == ComputeMode::CPU_ONLY || nhw.gpu_available)) {
@@ -1972,7 +2274,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.4 ready!\n";
+    std::cout << "  pcore-infer v3.5 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

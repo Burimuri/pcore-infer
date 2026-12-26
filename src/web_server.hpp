@@ -759,7 +759,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.7 — Local AI</title>
+<title>pcore-infer v3.7.1 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -868,7 +868,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
     <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
-    <strong>&#9889; pcore-infer v3.7</strong>
+    <strong>&#9889; pcore-infer v3.7.1</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
@@ -909,7 +909,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
         <option value="neural">N-Gram + Neural</option>
         <option value="off">Off</option>
       </select>
-      <span class="s-hint">Auto pauses neural drafting on MoEs if slower.</span>
+      <span class="s-hint">Auto pauses slow neural or low-hit N-gram drafts.</span>
     </label>
     <label class="s-field">KV-Cache Quant
       <select id="s-kv" onchange="saveSettings()">
@@ -920,12 +920,13 @@ static const char* kChatHtmlBody = R"HTML(<body>
     </label>
     <label class="s-field">Max Tokens
       <input id="s-max" type="number" min="128" max="4096" step="64" onchange="saveSettings()"/>
+      <span class="s-hint">Fast caps at 512; Max Quality uses &ge; 2048.</span>
     </label>
-    <label class="s-field">Temperature (<span id="s-temp-v">0.0</span>)
+    <label class="s-field"><span>Temperature (<span id="s-temp-v">0.0</span>)</span>
       <input id="s-temp" type="range" min="0" max="1.2" step="0.1" oninput="updateRangeLabels()" onchange="saveSettings()"/>
       <span class="s-hint">0.0 enables lossless 2-stage drafting.</span>
     </label>
-    <label class="s-field">Top-P (<span id="s-topp-v">0.90</span>)
+    <label class="s-field"><span>Top-P (<span id="s-topp-v">0.90</span>)</span>
       <input id="s-topp" type="range" min="0.1" max="1.0" step="0.05" oninput="updateRangeLabels()" onchange="saveSettings()"/>
     </label>
   </div>
@@ -956,7 +957,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
 </div>
 <div id="chat-model-bar"></div>
 <div id="chat"></div>
-<form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><div class="seg" id="q-seg" title="Speed / Quality"><button type="button" data-v="fast" onclick="setQuality('fast')">Fast</button><button type="button" data-v="balanced" onclick="setQuality('balanced')">Balanced</button><button type="button" data-v="max" onclick="setQuality('max')">Max Quality</button></div><button class="send" id="send-btn" type="submit">Send</button></form>
+<form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><div class="seg" id="q-seg" title="Speed / Quality"><button type="button" data-v="fast" title="No reasoning, aggressive drafting, max 512 tokens" onclick="setQuality('fast')">Fast</button><button type="button" data-v="balanced" title="Normal reasoning, adaptive drafting, uses Max Tokens setting" onclick="setQuality('balanced')">Balanced</button><button type="button" data-v="max" title="Full reasoning, conservative drafting, at least 2048 tokens" onclick="setQuality('max')">Max Quality</button></div><button class="send" id="send-btn" type="submit">Send</button></form>
 </main>
 </div>
 )HTML";
@@ -1686,7 +1687,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.7\""
+            os << "{\"version\":\"3.7.1\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"numa_nodes\":" << hw.numa_nodes
                << ",\"ram_mb\":" << hw.total_ram_mb
@@ -2287,7 +2288,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.7 ready!\n";
+    std::cout << "  pcore-infer v3.7.1 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

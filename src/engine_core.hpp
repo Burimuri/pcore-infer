@@ -553,6 +553,11 @@ public:
 
         int n_past_main = n_prompt;
         int adaptive_k = 6;
+        const bool huge_vocab = (n_vocab_ >= 128000);
+        int ngram_max_k = (allow_auto_gate && huge_vocab) ? 8 : 16;
+        int ngram_cooldown = 0;
+        int ngram_win_proposed = 0;
+        int ngram_win_hits = 0;
         float dyn_conf = cfg.conf_threshold;
         auto t0 = std::chrono::high_resolution_clock::now();
 
@@ -571,15 +576,21 @@ public:
             if (hit_stop || stats.tokens_generated >= cfg.max_tokens) break;
 
             const int ctx_room = std::max(0, n_ctx_ - n_past_main - 2);
-            const int max_ngram_allowed = std::min(16, ctx_room);
+            const int max_ngram_allowed = std::min(ngram_max_k, ctx_room);
             const int max_neural_allowed = std::min(adaptive_k, ctx_room);
             guessed.clear();
+            bool ran_ngram_this_step = false;
             bool ran_neural_this_step = false;
             double dt_draft_ms = 0.0;
 
             if (allow_ngram && ctx_room > 0) {
-                zero_drafter_.draft(history, static_cast<size_t>(max_ngram_allowed), guessed);
-                if (guessed.size() < 2) guessed.clear();
+                if (allow_auto_gate && ngram_cooldown > 0) {
+                    --ngram_cooldown;
+                } else if (max_ngram_allowed > 0) {
+                    zero_drafter_.draft(history, static_cast<size_t>(max_ngram_allowed), guessed);
+                    if (guessed.size() < 2) guessed.clear();
+                    else ran_ngram_this_step = true;
+                }
                 if (guessed.empty() && allow_neural_cfg && max_neural_allowed > 0 &&
                     (!allow_auto_gate || !auto_neural_paused_)) {
                     auto td0 = std::chrono::steady_clock::now();
@@ -676,6 +687,23 @@ public:
                     dyn_conf = std::max(0.45f, dyn_conf - 0.03f);
                 } else if (guessed.size() >= 2 && accepted == 0) {
                     dyn_conf = std::min(0.78f, dyn_conf + 0.04f);
+                }
+            }
+
+            if (allow_auto_gate && ran_ngram_this_step && !guessed.empty()) {
+                ngram_win_proposed += static_cast<int>(guessed.size());
+                ngram_win_hits += accepted;
+                if (ngram_win_proposed >= 48) {
+                    const double acc = static_cast<double>(ngram_win_hits) /
+                                       static_cast<double>(ngram_win_proposed);
+                    if (acc < 0.15) {
+                        ngram_cooldown = 32;
+                        ngram_max_k = huge_vocab ? 4 : 6;
+                    } else if (acc >= 0.45) {
+                        ngram_max_k = 16;
+                    }
+                    ngram_win_proposed = 0;
+                    ngram_win_hits = 0;
                 }
             }
 

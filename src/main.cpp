@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
     auto hw = pcore::HardwareAuto::detect(compute_mode);
     bool pinned = CpuTopology::pin_process_to_p_cores();
 
-    std::cout << "=== pcore-infer v3.8.1 ===\n";
+    std::cout << "=== pcore-infer v3.8.2 ===\n";
     std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
               << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB";
     if (hw.numa_nodes > 1) {

@@ -23,8 +23,11 @@ struct GgufLayout {
     uint32_t head_dim_v = 0;
     uint32_t head_dim_k_swa = 0;
     uint32_t head_dim_v_swa = 0;
+    uint32_t kv_lora_rank = 0;
+    uint32_t mla_rope_dim = 0;
     std::vector<uint32_t> head_count_kv_arr;
     std::vector<uint8_t> is_swa_arr;
+    std::vector<uint8_t> is_recurrent_arr;
     uint64_t file_bytes = 0;
     uint64_t layer_bytes = 0;   // sum of blk.* tensors
     uint64_t expert_bytes = 0;  // sum of blk.*.ffn_*_exps.weight tensors
@@ -66,12 +69,23 @@ inline uint64_t estimate_kv_mb(const GgufLayout& l, int n_ctx, bool kv_q4) {
     double elems = 0.0;
     for (int il = 0; il < n_kv_layers; ++il) {
         const size_t idx = static_cast<size_t>(il);
+        // Recurrent / linear-attention layers (e.g., Qwen3.5 Gated DeltaNet) keep a tiny
+        // fixed state rather than a growing token KV cache.
+        if (idx < l.is_recurrent_arr.size() && l.is_recurrent_arr[idx] != 0) {
+            continue;
+        }
+        const bool swa = (idx < l.is_swa_arr.size()) && (l.is_swa_arr[idx] != 0) && (l.sliding_window > 0);
+        const uint64_t layer_ctx = swa ? swa_ctx : static_cast<uint64_t>(n_ctx);
+        if (l.kv_lora_rank > 0) {
+            // MLA (Multi-head Latent Attention, e.g. GLM/DeepSeek) caches one latent vector per token.
+            const uint32_t width = l.kv_lora_rank + l.mla_rope_dim;
+            elems += static_cast<double>(layer_ctx) * static_cast<double>(width);
+            continue;
+        }
         const uint32_t kv_h = (idx < l.head_count_kv_arr.size())
             ? l.head_count_kv_arr[idx]
             : l.n_head_kv;
         if (kv_h == 0) continue;
-        const bool swa = (idx < l.is_swa_arr.size()) && (l.is_swa_arr[idx] != 0) && (l.sliding_window > 0);
-        const uint64_t layer_ctx = swa ? swa_ctx : static_cast<uint64_t>(n_ctx);
         const uint32_t hd_k = (swa && l.head_dim_k_swa > 0) ? l.head_dim_k_swa : l.head_dim_k;
         const uint32_t hd_v = (swa && l.head_dim_v_swa > 0) ? l.head_dim_v_swa : l.head_dim_v;
         elems += static_cast<double>(layer_ctx)
@@ -100,13 +114,20 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
     const uint64_t main_full_need = main_file_mb + main_overhead;
     plan.need_full_mb = main_full_need;
 
+    const bool has_draft = (draft != nullptr && draft->ok);
+    uint64_t draft_need = 0;
+    if (has_draft) {
+        plan.kv_draft_mb = estimate_kv_mb(*draft, n_ctx, kv_q4);
+        draft_need = bytes_to_mib_ceil(draft->file_bytes) + plan.kv_draft_mb + kComputeDraftMb;
+    }
+
     // Small/medium models (<= ~4B Q4) that fit completely in free VRAM run lowest-latency
     // directly on the GPU with lightweight N-gram drafting instead of loading an extra draft model.
     if (allow_auto_skip_draft && main.ok && main.n_layer > 0 &&
         main_file_mb <= kSmallFullGpuMaxMb && main_full_need <= budget) {
         plan.ngl_main = 999;
         plan.ngl_draft = 0;
-        plan.skip_neural_draft = (draft != nullptr && draft->ok);
+        plan.skip_neural_draft = has_draft;
         plan.main_gpu_mb = main_file_mb;
         plan.detail = "Hybrid plan: main all " + std::to_string(main.n_layer) + "/"
                     + std::to_string(main.n_layer) + " layers on GPU";
@@ -119,22 +140,37 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         return plan;
     }
 
-    bool draft_on_gpu = false;
-    if (draft && draft->ok) {
-        plan.kv_draft_mb = estimate_kv_mb(*draft, n_ctx, kv_q4);
-        const uint64_t draft_need = bytes_to_mib_ceil(draft->file_bytes) + plan.kv_draft_mb + kComputeDraftMb;
-        if (draft_need <= budget) {
-            plan.ngl_draft = 999;
-            budget -= draft_need;
-            draft_on_gpu = true;
-        } else {
-            plan.ngl_draft = 0;
+    // Never let a draft model kick a fitting main model off the GPU:
+    // if main fits alone in VRAM, keep 100% of main on GPU and only load draft on GPU if both fit.
+    if (main.ok && main.n_layer > 0 && main_full_need <= budget) {
+        plan.ngl_main = 999;
+        plan.main_gpu_mb = main_file_mb;
+        bool draft_on_gpu = false;
+        if (has_draft) {
+            if (main_full_need + draft_need <= budget) {
+                plan.ngl_draft = 999;
+                draft_on_gpu = true;
+            } else {
+                plan.ngl_draft = 0;
+                plan.skip_neural_draft = allow_auto_skip_draft;
+            }
         }
+        plan.detail = "Hybrid plan: main all " + std::to_string(main.n_layer) + "/"
+                    + std::to_string(main.n_layer) + " layers on GPU";
+        if (has_draft) {
+            plan.detail += draft_on_gpu ? ", draft on GPU"
+                         : (plan.skip_neural_draft ? ", N-gram drafting (keeping 100% of main on GPU)" : ", draft on CPU");
+        }
+        plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
+                     + std::to_string(kVramReserveMb) + " MB VRAM reserve, "
+                     + std::to_string(free_mb) + " MB free";
+        return plan;
     }
 
-    budget -= (std::min)(budget, main_overhead);
-
     if (!main.ok || main.n_layer <= 0) {
+        if (has_draft && draft_need <= budget) {
+            plan.ngl_draft = 999;
+        }
         plan.ngl_main = 0;
         plan.detail = "Hybrid plan: unknown GGUF layout, keeping main model on CPU ("
                     + std::to_string(free_mb) + " MB free, "
@@ -142,10 +178,12 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         return plan;
     }
 
+    const uint64_t main_budget = (budget > main_overhead) ? (budget - main_overhead) : 0ULL;
+
     // For any MoE model larger than the remaining VRAM budget (regardless of GPU size:
     // 4 GB, 8 GB, 12 GB, 16 GB, 24 GB+), keep Attention/Router/Shared Experts/KV/output
     // on the GPU and offload only the large expert tensors to pinned P-Cores.
-    plan.moe_cpu_override = main.is_moe && (main_file_mb > budget);
+    plan.moe_cpu_override = main.is_moe && (main_file_mb > main_budget);
 
     const uint64_t active_layer_bytes =
         (plan.moe_cpu_override && main.layer_bytes > main.expert_bytes)
@@ -155,11 +193,28 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         uint64_t{1},
         bytes_to_mib_ceil(active_layer_bytes / static_cast<uint64_t>(main.n_layer)));
     const uint64_t other_mb = bytes_to_mib_ceil(main.other_bytes);
+    const uint64_t all_active_need = per_layer_mb * static_cast<uint64_t>(main.n_layer) + other_mb;
 
-    const uint64_t fit = budget / per_layer_mb;
+    bool draft_on_gpu = false;
+    uint64_t layer_budget = main_budget;
+    if (has_draft) {
+        if (plan.moe_cpu_override && all_active_need <= main_budget && all_active_need + draft_need > main_budget) {
+            // Keep all active MoE layers on GPU instead of sacrificing layers for the draft model.
+            plan.ngl_draft = 0;
+            plan.skip_neural_draft = allow_auto_skip_draft;
+        } else if (draft_need <= layer_budget) {
+            plan.ngl_draft = 999;
+            layer_budget -= draft_need;
+            draft_on_gpu = true;
+        } else {
+            plan.ngl_draft = 0;
+        }
+    }
+
+    const uint64_t fit = layer_budget / per_layer_mb;
     if (fit >= static_cast<uint64_t>(main.n_layer)) {
         const uint64_t used_layers_mb = per_layer_mb * static_cast<uint64_t>(main.n_layer);
-        const uint64_t rem = (budget > used_layers_mb) ? (budget - used_layers_mb) : 0ULL;
+        const uint64_t rem = (layer_budget > used_layers_mb) ? (layer_budget - used_layers_mb) : 0ULL;
         if (rem >= other_mb) {
             plan.ngl_main = 999;
             plan.main_gpu_mb = used_layers_mb + other_mb;
@@ -172,8 +227,8 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         plan.main_gpu_mb = per_layer_mb * static_cast<uint64_t>(plan.ngl_main);
     }
 
-    // Protect models with shared KV caches (e.g., Gemma 4) from splitting consumer layers
-    // away from their KV producer layers across CPU and GPU.
+    // Protect models with shared KV caches (e.g., Gemma 4, Gemma 3n) from splitting consumer
+    // layers away from their KV producer layers across CPU and GPU.
     if (main.shared_kv_layers > 0 &&
         main.shared_kv_layers < static_cast<uint32_t>(main.n_layer) &&
         plan.ngl_main < main.n_layer) {
@@ -190,8 +245,9 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         : (std::to_string(plan.ngl_main) + "/" + std::to_string(main.n_layer));
 
     plan.detail = "Hybrid plan: main " + layers_str + " layers on GPU";
-    if (draft && draft->ok) {
-        plan.detail += draft_on_gpu ? ", draft on GPU" : ", draft on CPU";
+    if (has_draft) {
+        plan.detail += draft_on_gpu ? ", draft on GPU"
+                     : (plan.skip_neural_draft ? ", N-gram drafting (keeping active MoE layers on GPU)" : ", draft on CPU");
     }
     if (plan.moe_cpu_override) {
         plan.detail += ", MoE experts on CPU";

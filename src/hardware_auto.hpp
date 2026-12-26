@@ -387,11 +387,21 @@ public:
             const uint32_t hd_k_swa = read_gguf_u32(ctx, pfx + "attention.key_length_swa", hd_k);
             const uint32_t hd_v_swa = read_gguf_u32(ctx, pfx + "attention.value_length_swa", hd_v);
             const uint32_t expert_count = read_gguf_u32(ctx, pfx + "expert_count", 0);
-            const uint32_t shared_kv = read_gguf_u32(ctx, pfx + "attention.shared_kv_layers", 0);
+            uint32_t shared_kv = read_gguf_u32(ctx, pfx + "attention.shared_kv_layers", 0);
+            if (shared_kv == 0 && arch == "gemma3n" && n_layer > 20) {
+                // Match llama.cpp gemma3n.cpp: n_layer_kv_from_start = 20
+                shared_kv = n_layer - 20;
+            }
             const uint32_t swa = read_gguf_u32(ctx, pfx + "attention.sliding_window", 0);
             std::vector<uint8_t> swa_arr = read_gguf_bool_arr(ctx, pfx + "attention.sliding_window_pattern");
             if (swa_arr.empty() && swa > 0 && n_layer > 0) {
-                const uint32_t swa_pat = read_gguf_u32(ctx, pfx + "attention.sliding_window_pattern", 0);
+                uint32_t swa_pat = read_gguf_u32(ctx, pfx + "attention.sliding_window_pattern", 0);
+                if (swa_pat <= 1) {
+                    // Match llama.cpp load_swa_pattern() defaults for known architectures.
+                    if (arch == "gemma3") swa_pat = 6;
+                    else if (arch == "gemma3n") swa_pat = 5;
+                    else if (arch == "openai-moe") swa_pat = 2;
+                }
                 if (swa_pat > 1) {
                     swa_arr.reserve(n_layer);
                     for (uint32_t i = 0; i < n_layer; ++i) {
@@ -399,6 +409,25 @@ public:
                     }
                 }
             }
+
+            // Hybrid linear-attention / recurrent layers (Qwen3.5, Qwen3.5 MoE, Qwen3-Next)
+            std::vector<uint8_t> rec_arr = read_gguf_bool_arr(ctx, pfx + "attention.recurrent_layers");
+            if (rec_arr.empty() && n_layer > 0) {
+                uint32_t full_interval = read_gguf_u32(ctx, pfx + "full_attention_interval", 0);
+                if (full_interval == 0 && (arch == "qwen35" || arch == "qwen35moe" || arch == "qwen3next")) {
+                    full_interval = 4;
+                }
+                if (full_interval > 1) {
+                    rec_arr.reserve(n_layer);
+                    for (uint32_t i = 0; i < n_layer; ++i) {
+                        rec_arr.push_back(((i + 1) % full_interval != 0) ? 1u : 0u);
+                    }
+                }
+            }
+
+            // MLA (Multi-head Latent Attention, e.g. GLM-4.7 / DeepSeek)
+            const uint32_t kv_lora_rank = read_gguf_u32(ctx, pfx + "attention.kv_lora_rank", 0);
+            const uint32_t rope_dim = read_gguf_u32(ctx, pfx + "rope.dimension_count", 0);
 
             l.n_layer = static_cast<int>(n_layer);
             l.shared_kv_layers = shared_kv;
@@ -408,8 +437,11 @@ public:
             l.head_dim_v = hd_v;
             l.head_dim_k_swa = hd_k_swa;
             l.head_dim_v_swa = hd_v_swa;
+            l.kv_lora_rank = kv_lora_rank;
+            l.mla_rope_dim = (kv_lora_rank > 0) ? rope_dim : 0;
             l.head_count_kv_arr = kv_arr;
             l.is_swa_arr = std::move(swa_arr);
+            l.is_recurrent_arr = std::move(rec_arr);
             l.is_moe = (expert_count > 0);
         }
 
@@ -428,6 +460,7 @@ public:
                 l.other_bytes += tsize;
             }
         }
+        if (l.expert_bytes > 0) l.is_moe = true;
 
         gguf_free(ctx);
         l.ok = (l.n_layer > 0) || (l.layer_bytes + l.other_bytes > 0);

@@ -9,6 +9,11 @@ on:
         description: 'New release version (e.g. v3.0.0)'
         required: true
         type: string
+      include_macos:
+        description: 'Also build macOS Apple Silicon package (requires available GitHub macOS runner)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -24,9 +29,6 @@ jobs:
             ext: zip
           - os: ubuntu-22.04
             platform: linux-x64
-            ext: tar.gz
-          - os: macos-15
-            platform: macos-arm64
             ext: tar.gz
     runs-on: ${{ matrix.os }}
     env:
@@ -87,8 +89,57 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
+  package-macos:
+    if: ${{ inputs.include_macos == true }}
+    runs-on: macos-15
+    env:
+      ARCHIVE: pcore-infer-macos-arm64.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CPU build
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF -DGGML_NATIVE=OFF
+          -DGGML_OPENMP=OFF -DHTTPLIB_USE_OPENSSL_IF_AVAILABLE=OFF
+          -DHTTPLIB_USE_ZLIB_IF_AVAILABLE=OFF -DHTTPLIB_USE_BROTLI_IF_AVAILABLE=OFF
+          -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - name: Build executables
+        run: cmake --build build --config Release --target pcore-infer pcore-core --parallel 3
+      - name: Stage programs and license notices
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p package/licenses
+          cp build/{pcore-infer,pcore-core} package/
+          cp README.md LICENSE package/
+          cp build/_deps/llama_cpp-src/LICENSE package/licenses/llama.cpp.txt
+          cp build/_deps/httplib-src/LICENSE package/licenses/cpp-httplib.txt
+          cp -r build/_deps/llama_cpp-src/licenses package/licenses/llama-third-party
+      - name: Check that the packaged programs start
+        shell: bash
+        run: |
+          set -eu
+          cd package
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          for name, args, expected in [('pcore-infer', ['--cpu-only', '--cli'], '-m <model.gguf>'), ('pcore-core', [], 'Usage:')]:
+              exe = Path(name).resolve()
+              run = subprocess.run([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if run.returncode != 1 or expected.encode() not in run.stdout:
+                  raise SystemExit(f'{name}: exit {run.returncode}: {run.stdout!r}')
+          PY
+      - name: Archive Unix
+        run: tar -czf "$ARCHIVE" -C package .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
   publish:
-    needs: package
+    needs: [package, package-macos]
+    if: ${{ always() && !cancelled() && needs.package.result == 'success' && (needs.package-macos.result == 'success' || needs.package-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,7 +157,12 @@ jobs:
           set -eu
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          if [[ -f pcore-infer-macos-arm64.tar.gz ]]; then
+            NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows/Linux x64 (AVX2/FMA) and macOS Apple Silicon (arm64) packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries).'
+          else
+            NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 and Linux x64 CPU packages (AVX2/FMA) with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries). Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
+          fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "pcore-infer $RELEASE_TAG – CPU Edition" \
-            --notes 'Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Windows/Linux: x64 with AVX2/FMA, macOS: Apple Silicon (arm64). Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries).' \
+            --notes "$NOTES" \
             *.zip *.tar.gz SHA256SUMS.txt

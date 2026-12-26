@@ -144,6 +144,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -157,12 +158,19 @@ jobs:
           set -eu
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
-          if [[ -f pcore-infer-macos-arm64.tar.gz ]]; then
-            NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows/Linux x64 (AVX2/FMA) and macOS Apple Silicon (arm64) packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries).'
+          if [[ -f ../RELEASE_NOTES.md ]]; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "pcore-infer $RELEASE_TAG – CPU Edition" \
+              --notes-file ../RELEASE_NOTES.md \
+              *.zip *.tar.gz SHA256SUMS.txt
           else
-            NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 and Linux x64 CPU packages (AVX2/FMA) with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries). Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
+            if [[ -f pcore-infer-macos-arm64.tar.gz ]]; then
+              NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows/Linux x64 (AVX2/FMA) and macOS Apple Silicon (arm64) packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries).'
+            else
+              NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 and Linux x64 CPU packages (AVX2/FMA) with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. CPU-only build (no CUDA or Vulkan binaries). Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
+            fi
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "pcore-infer $RELEASE_TAG – CPU Edition" \
+              --notes "$NOTES" \
+              *.zip *.tar.gz SHA256SUMS.txt
           fi
-          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "pcore-infer $RELEASE_TAG – CPU Edition" \
-            --notes "$NOTES" \
-            *.zip *.tar.gz SHA256SUMS.txt

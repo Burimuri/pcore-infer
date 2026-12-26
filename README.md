@@ -34,10 +34,14 @@ The server listens on `127.0.0.1:8080`. Open `http://localhost:8080` in your bro
 | `-p`, `-n` | CLI prompt and maximum number of new tokens to generate |
 | `-c`, `--port` | Context size and local HTTP server port |
 | `--cpu-only` | Disable GPU offloading |
-| `--no-draft` | Disable all draft proposals; without this flag and without `-md`, only N-gram drafting is active |
+| `--no-draft` | Disable all draft proposals (equivalent to `--draft-mode off`) |
+| `--draft-mode` | Drafting mode: `auto` (default, pauses neural draft if slower), `ngram`, `neural`, or `off` |
+| `--temp`, `--top-p` | Sampling temperature (default `0.0` = lossless greedy + drafting) and nucleus Top-P (default `0.90`) |
 | `--conf` | Minimum confidence threshold for neural draft proposals (default: `0.60`) |
 
-`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` returns Server-Sent Events in OpenAI streaming format. Example while the server is running (Bash):
+The browser UI includes a **Settings** drawer (System Prompt, Drafting Mode, Max Tokens, Temperature, Top-P), offline **Markdown rendering** with code-block Copy buttons, collapsible `<think>` reasoning blocks, a **Stop** button for mid-generation cancellation, live `tok/s` & draft-hit stats, automatic detection of custom `models/*.gguf` files, and 1-click model deletion.
+
+`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` supports both SSE streaming (`stream: true`, default, with `pcore_stats`) and non-streaming JSON responses (`stream: false`), plus `max_tokens`, `temperature`, `top_p`, `draft_mode`, and CORS preflight (`OPTIONS`). Example while the server is running (Bash):
 
 ```bash
 curl -N http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -50,10 +54,10 @@ Full OpenAI API compatibility is not claimed. The web presets download models fr
 
 | Component | Responsibility |
 | --- | --- |
-| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp integration, greedy sampling, chat prefix cache, and draft verification |
-| [`src/zero_draft.hpp`](src/zero_draft.hpp) | N-gram draft proposals from the last two to four tokens |
+| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp integration, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
+| [`src/zero_draft.hpp`](src/zero_draft.hpp) | Direct prompt-suffix lookup (4-/3-gram verbatim spans) with hash-map N-gram fallback |
 | [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Hardware profile, context size, and GPU offload defaults |
-| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI, model presets, and streaming endpoints |
+| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (Markdown, `<think>`, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
 | [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2 kernels, transformer, and tiled prompt prefill |
 
 CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default) and CUDA (`PCORE_ENABLE_CUDA`, disabled by default), which require the corresponding SDKs and drivers. The tests and benchmarks below cover **Windows x64 CPU only**, not GPU performance or other operating systems.

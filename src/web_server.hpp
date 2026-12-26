@@ -3,6 +3,7 @@
 #include <httplib.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace pcore {
@@ -517,6 +519,117 @@ inline bool is_file_complete(const std::string& path) {
     return file_size_or_zero(path) > 1024ULL * 1024ULL;
 }
 
+inline size_t skip_json_ws(const std::string& s, size_t pos) {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+    return pos;
+}
+
+inline size_t find_top_level_json_value(const std::string& body, const std::string& key) {
+    int depth = 0;
+    size_t i = skip_json_ws(body, 0);
+    if (i >= body.size() || body[i] != '{') return std::string::npos;
+    ++i;
+    depth = 1;
+    while (i < body.size()) {
+        char c = body[i];
+        if (c == '\"') {
+            if (depth == 1) {
+                size_t kpos = i;
+                std::string k = parse_json_str(body, kpos);
+                size_t after_key = skip_json_ws(body, kpos);
+                if (after_key < body.size() && body[after_key] == ':') {
+                    if (k == key) return skip_json_ws(body, after_key + 1);
+                    i = after_key + 1;
+                    continue;
+                }
+                i = kpos;
+                continue;
+            }
+            ++i;
+            while (i < body.size()) {
+                if (body[i] == '\\') { i += 2; continue; }
+                if (body[i] == '\"') { ++i; break; }
+                ++i;
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') ++depth;
+        else if (c == '}' || c == ']') {
+            --depth;
+            if (depth <= 0) break;
+        }
+        ++i;
+    }
+    return std::string::npos;
+}
+
+inline bool extract_json_bool(const std::string& body, const std::string& key, bool default_val) {
+    size_t p = find_top_level_json_value(body, key);
+    if (p == std::string::npos) return default_val;
+    if (body.compare(p, 4, "true") == 0) return true;
+    if (body.compare(p, 5, "false") == 0) return false;
+    return default_val;
+}
+
+inline double extract_json_number(const std::string& body, const std::string& key, double default_val) {
+    size_t p = find_top_level_json_value(body, key);
+    if (p == std::string::npos) return default_val;
+    char* end = nullptr;
+    double val = std::strtod(body.c_str() + p, &end);
+    if (end == body.c_str() + p || !std::isfinite(val)) return default_val;
+    return val;
+}
+
+inline std::string extract_json_string(const std::string& body, const std::string& key, const std::string& default_val) {
+    size_t p = find_top_level_json_value(body, key);
+    if (p == std::string::npos || p >= body.size() || body[p] != '\"') return default_val;
+    return parse_json_str(body, p);
+}
+
+inline bool is_safe_gguf_filename(const std::string& name) {
+    if (name.empty() || name.size() > 240) return false;
+    if (name.find("..") != std::string::npos) return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':') return false;
+    }
+    if (name.size() < 6) return false;
+    std::string ext = name.substr(name.size() - 5);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return ext == ".gguf";
+}
+
+struct LocalModelEntry {
+    std::string file;
+    std::string path;
+    uint64_t bytes = 0;
+};
+
+inline std::vector<LocalModelEntry> scan_local_gguf_files() {
+    namespace fs = std::filesystem;
+    std::vector<LocalModelEntry> out;
+    std::unordered_set<std::string> known;
+    for (const auto& p : get_presets()) {
+        if (!p.main_file.empty()) known.insert(fs::path(p.main_file).filename().string());
+        if (!p.draft_file.empty()) known.insert(fs::path(p.draft_file).filename().string());
+    }
+    std::error_code ec;
+    if (!fs::exists("models", ec) || !fs::is_directory("models", ec)) return out;
+    for (const auto& entry : fs::directory_iterator("models", ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fname = entry.path().filename().string();
+        if (!is_safe_gguf_filename(fname)) continue;
+        if (known.count(fname)) continue;
+        uint64_t sz = static_cast<uint64_t>(entry.file_size(ec));
+        if (ec || sz <= 1024ULL * 1024ULL) continue;
+        out.push_back({fname, (fs::path("models") / fname).string(), sz});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const LocalModelEntry& a, const LocalModelEntry& b) { return a.file < b.file; });
+    return out;
+}
+
 struct DownloadState {
     std::mutex mu;
     bool busy = false;
@@ -646,54 +759,80 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.1 — Local AI</title>
+<title>pcore-infer v3.2 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
-  header{padding:12px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-  .hdr-left{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  header{padding:11px 20px;background:#161b22;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .hdr-left,.hdr-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .badge{font-size:12px;background:#238636;color:#fff;padding:4px 10px;border-radius:12px}
   .badge-dim{font-size:12px;background:#21262d;border:1px solid #30363d;color:#c9d1d9;padding:3px 9px;border-radius:12px}
+  .badge-info{font-size:11px;background:#1f2d3d;border:1px solid #2c4d75;color:#79c0ff;padding:3px 9px;border-radius:12px}
   .btn-sec{background:#21262d;color:#e6edf3;border:1px solid #30363d;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px}
   .btn-sec:hover{background:#30363d}
-  #setup{padding:20px;max-width:960px;width:calc(100% - 32px);margin:18px auto;background:#161b22;border:1px solid #30363d;border-radius:12px;display:none;max-height:76vh;overflow-y:auto}
+  .panel{padding:18px 20px;max-width:960px;width:calc(100% - 32px);margin:14px auto 0;background:#161b22;border:1px solid #30363d;border-radius:12px;display:none}
+  #setup{max-height:72vh;overflow-y:auto}
   .setup-hdr{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-  .setup-hdr h3{margin:0;font-size:18px}
+  .setup-hdr h3{margin:0;font-size:17px}
   .search{padding:8px 12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:14px;min-width:220px}
-  .filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
-  .chip{background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:5px 12px;border-radius:999px;font-size:12px;cursor:pointer}
+  .filters{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
+  .chip{background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:5px 11px;border-radius:999px;font-size:12px;cursor:pointer}
   .chip.active{background:#1f6feb;border-color:#1f6feb;color:#fff}
-  #progress-box{display:none;background:#0d1117;border:1px solid #1f6feb;border-radius:10px;padding:14px;margin-bottom:14px}
+  #progress-box{display:none;background:#0d1117;border:1px solid #1f6feb;border-radius:10px;padding:13px;margin-bottom:12px}
   #progress-box.error{border-color:#f85149}
   #progress-box.ready{border-color:#238636}
   .prog-top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px;margin-bottom:8px}
   .prog-track{height:10px;background:#21262d;border-radius:999px;overflow:hidden}
   .prog-fill{height:100%;width:0%;background:linear-gradient(90deg,#1f6feb,#3fb950);transition:width .25s ease}
-  .prog-meta{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:#8b949e;margin-top:8px}
+  .prog-meta{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:#8b949e;margin-top:6px}
   #presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(390px,1fr));gap:10px}
   .preset{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;background:#0d1117;border:1px solid #30363d;border-radius:10px}
   .preset.downloaded{border-color:#2ea043}
   .p-info{min-width:0}
   .p-title{font-weight:600;font-size:14px;margin-bottom:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .p-tags{display:flex;gap:6px;flex-wrap:wrap;font-size:11px;color:#8b949e;align-items:center}
+  .p-tags{display:flex;gap:5px;flex-wrap:wrap;font-size:11px;color:#8b949e;align-items:center}
   .tag{background:#21262d;border:1px solid #30363d;padding:1px 7px;border-radius:6px;color:#c9d1d9}
   .tag-cat{background:#1f2d3d;border-color:#2c4d75;color:#79c0ff}
   .tag-new{background:#2d1f47;border-color:#8957e5;color:#d2a8ff;font-weight:600}
   .tag-ok{background:#122d1b;border-color:#238636;color:#3fb950}
+  .tag-local{background:#302310;border-color:#9e6a03;color:#e3b341}
   .p-size{margin-top:6px;font-size:12px;color:#8b949e}
-  .p-btn{padding:8px 13px;border-radius:8px;border:none;background:#238636;color:#fff;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
+  .p-actions{display:flex;gap:6px;flex-shrink:0}
+  .p-btn{padding:7px 12px;border-radius:8px;border:none;background:#238636;color:#fff;font-weight:600;font-size:12px;cursor:pointer;white-space:nowrap}
   .p-btn:hover{background:#2ea043}
   .p-btn.resume{background:#1f6feb}
+  .p-btn.del{background:#21262d;border:1px solid #f85149;color:#ff7b72}
+  .p-btn.del:hover{background:#3d1a1e}
   .p-btn:disabled{opacity:.5;cursor:not-allowed}
+  .s-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+  .s-field{display:flex;flex-direction:column;gap:5px;font-size:12px;color:#c9d1d9}
+  .s-field.full{grid-column:1 / -1}
+  .s-field input,.s-field select,.s-field textarea{background:#0d1117;border:1px solid #30363d;border-radius:8px;color:#e6edf3;padding:8px 10px;font-size:13px;font-family:inherit}
+  .s-field textarea{min-height:68px;resize:vertical}
+  .s-hint{font-size:11px;color:#8b949e}
   #chat{flex:1;overflow-y:auto;padding:20px;max-width:960px;width:100%;margin:0 auto}
-  .msg{margin-bottom:16px;padding:12px 16px;border-radius:10px;white-space:pre-wrap;line-height:1.5}
-  .user{background:#1f6feb;margin-left:15%}
-  .bot{background:#161b22;border:1px solid #30363d;margin-right:10%}
-  .stats{font-size:12px;color:#8b949e;margin-top:6px}
+  .msg{margin-bottom:16px;padding:12px 16px;border-radius:10px;line-height:1.55;word-break:break-word}
+  .user{background:#1f6feb;margin-left:15%;white-space:pre-wrap}
+  .bot{background:#161b22;border:1px solid #30363d;margin-right:8%}
+  .msg-body p{margin:0 0 8px 0}.msg-body p:last-child{margin-bottom:0}
+  .msg-body h1,.msg-body h2,.msg-body h3{margin:10px 0 6px;font-size:1.05em}
+  .msg-body ul{margin:6px 0;padding-left:20px}
+  .msg-body code.inl{background:#21262d;padding:1px 5px;border-radius:5px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.9em}
+  .code-blk{margin:8px 0;border:1px solid #30363d;border-radius:8px;overflow:hidden;background:#0d1117}
+  .code-hdr{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;background:#21262d;font-size:11px;color:#8b949e}
+  .copy-btn{background:#30363d;color:#e6edf3;border:none;border-radius:5px;padding:2px 8px;font-size:11px;cursor:pointer}
+  .copy-btn:hover{background:#484f58}
+  .code-blk pre{margin:0;padding:10px 12px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;line-height:1.45}
+  details.think{margin:0 0 10px;background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:6px 10px}
+  details.think summary{cursor:pointer;font-size:12px;color:#8b949e;user-select:none}
+  .think-body{margin-top:6px;font-size:13px;color:#8b949e;white-space:pre-wrap}
+  .stats{font-size:12px;color:#8b949e;margin-top:8px}
   form{display:flex;gap:10px;padding:14px 20px;background:#161b22;border-top:1px solid #30363d;max-width:960px;width:100%;margin:0 auto}
   input#inp{flex:1;padding:12px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#fff;font-size:15px}
   button.send{padding:12px 22px;border-radius:8px;border:none;background:#238636;color:#fff;font-weight:600;cursor:pointer}
   button.send:hover{background:#2ea043}
+  button.send.stop{background:#da3633}
+  button.send.stop:hover{background:#f85149}
 </style>
 </head>
 )HTML";
@@ -701,16 +840,48 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
-    <strong>&#9889; pcore-infer v3.1</strong>
+    <strong>&#9889; pcore-infer v3.2</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
+    <span class="badge-info" id="draft-badge" style="display:none"></span>
   </div>
-  <div>
+  <div class="hdr-right">
     <button class="btn-sec" onclick="newChat()">+ New Chat</button>
+    <button class="btn-sec" onclick="toggleSettings()">Settings</button>
     <button class="btn-sec" onclick="toggleSetup()">Models</button>
   </div>
 </header>
-<div id="setup">
+<div id="settings" class="panel">
+  <div class="setup-hdr">
+    <h3>Generation Settings</h3>
+    <button class="btn-sec" onclick="toggleSettings()">Close</button>
+  </div>
+  <div class="s-grid">
+    <label class="s-field full">System Prompt
+      <textarea id="s-sys" placeholder="Optional system instructions..." onchange="saveSettings()"></textarea>
+    </label>
+    <label class="s-field">Drafting Mode
+      <select id="s-draft" onchange="saveSettings()">
+        <option value="auto">Auto (Smart)</option>
+        <option value="ngram">N-Gram Only</option>
+        <option value="neural">N-Gram + Neural</option>
+        <option value="off">Off</option>
+      </select>
+      <span class="s-hint">Auto pauses neural drafting on MoEs if slower.</span>
+    </label>
+    <label class="s-field">Max Tokens
+      <input id="s-max" type="number" min="128" max="4096" step="64" onchange="saveSettings()"/>
+    </label>
+    <label class="s-field">Temperature (<span id="s-temp-v">0.0</span>)
+      <input id="s-temp" type="range" min="0" max="1.2" step="0.1" oninput="updateRangeLabels()" onchange="saveSettings()"/>
+      <span class="s-hint">0.0 enables lossless 2-stage drafting.</span>
+    </label>
+    <label class="s-field">Top-P (<span id="s-topp-v">0.90</span>)
+      <input id="s-topp" type="range" min="0.1" max="1.0" step="0.05" oninput="updateRangeLabels()" onchange="saveSettings()"/>
+    </label>
+  </div>
+</div>
+<div id="setup" class="panel">
   <div class="setup-hdr">
     <h3>Choose a Model Preset (1-Click Download &amp; Start)</h3>
     <input class="search" id="search" placeholder="Search models..." oninput="renderPresets()"/>
@@ -735,19 +906,51 @@ static const char* kChatHtmlBody = R"HTML(<body>
   <div id="presets"></div>
 </div>
 <div id="chat"></div>
-<form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><button class="send">Send</button></form>
+<form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><button class="send" id="send-btn" type="submit">Send</button></form>
 )HTML";
 
-static const char* kChatHtmlScript = R"HTML(<script>
+static const char* kChatHtmlScript1 = R"HTML(<script>
 let history = [];
 let allPresets = [];
+let localModels = [];
 let activeCategory = 'All';
 let isBusy = false;
+let isGenerating = false;
+let abortCtrl = null;
 let pollTimer = null;
-const categories = ['All','Latest','Fast','Balanced','Large','Coding','Reasoning','MoE','Downloaded'];
+const SETTINGS_KEY = 'pcore_settings_v32';
+const categories = ['All','Latest','Fast','Balanced','Large','Coding','Reasoning','MoE','Downloaded','Local'];
 const chat = document.getElementById('chat');
 const inp = document.getElementById('inp');
 const setup = document.getElementById('setup');
+const settingsEl = document.getElementById('settings');
+const sendBtn = document.getElementById('send-btn');
+
+function loadSettings(){
+  let s = {sys:'', draft:'auto', max:1024, temp:0.0, topp:0.9};
+  try { Object.assign(s, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch {}
+  document.getElementById('s-sys').value = s.sys || '';
+  document.getElementById('s-draft').value = s.draft || 'auto';
+  document.getElementById('s-max').value = Math.max(128, Math.min(4096, Number(s.max) || 1024));
+  document.getElementById('s-temp').value = Math.max(0, Math.min(1.2, Number(s.temp) || 0));
+  document.getElementById('s-topp').value = Math.max(0.1, Math.min(1.0, Number(s.topp) || 0.9));
+  updateRangeLabels();
+  return s;
+}
+function getSettings(){
+  return {
+    sys: document.getElementById('s-sys').value.trim(),
+    draft: document.getElementById('s-draft').value,
+    max: Math.max(128, Math.min(4096, parseInt(document.getElementById('s-max').value, 10) || 1024)),
+    temp: parseFloat(document.getElementById('s-temp').value) || 0,
+    topp: parseFloat(document.getElementById('s-topp').value) || 0.9
+  };
+}
+function updateRangeLabels(){
+  document.getElementById('s-temp-v').textContent = (parseFloat(document.getElementById('s-temp').value) || 0).toFixed(1);
+  document.getElementById('s-topp-v').textContent = (parseFloat(document.getElementById('s-topp').value) || 0.9).toFixed(2);
+}
+function saveSettings(){ try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(getSettings())); } catch {} }
 
 function fmtMB(mb){
   if(mb >= 1024) return `${mb.toFixed(1)} MB (${(mb/1024).toFixed(2)} GB)`;
@@ -757,12 +960,84 @@ function fmtETA(remMB, speed){
   if(!speed || speed < 0.05 || remMB <= 0) return '';
   const sec = Math.round(remMB / speed);
   if(sec < 60) return `ETA ~${sec}s`;
-  const m = Math.floor(sec / 60), s = sec % 60;
-  return `ETA ~${m}m ${s}s`;
+  return `ETA ~${Math.floor(sec/60)}m ${sec%60}s`;
 }
 function esc(s){
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
+function copyCode(btn){
+  const code = btn.closest('.code-blk').querySelector('code').textContent;
+  const done = () => { const o = btn.textContent; btn.textContent = 'Copied!'; setTimeout(()=>btn.textContent=o, 1200); };
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(code).then(done).catch(() => fallbackCopy(code, done));
+  } else { fallbackCopy(code, done); }
+}
+function fallbackCopy(text, cb){
+  const ta = document.createElement('textarea');
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); } catch {}
+  document.body.removeChild(ta); cb();
+}
+function fmtInline(raw){
+  let s = esc(raw);
+  s = s.replace(/`([^`\n]+)`/g, '<code class="inl">$1</code>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  return s;
+}
+function renderBlocks(text){
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return parts.map(part => {
+    if(part.startsWith('```') && part.endsWith('```') && part.length >= 6){
+      const inner = part.slice(3, -3);
+      const nl = inner.indexOf('\n');
+      const lang = (nl >= 0 ? inner.slice(0, nl) : '').trim() || 'code';
+      const body = nl >= 0 ? inner.slice(nl + 1) : inner;
+      return `<div class="code-blk"><div class="code-hdr"><span>${esc(lang)}</span><button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(body)}</code></pre></div>`;
+    }
+    const openFence = part.indexOf('```');
+    if(openFence >= 0){
+      const before = part.slice(0, openFence);
+      const tail = part.slice(openFence + 3);
+      const nl = tail.indexOf('\n');
+      const lang = (nl >= 0 ? tail.slice(0, nl) : '').trim() || 'code';
+      const body = nl >= 0 ? tail.slice(nl + 1) : '';
+      return renderBlocks(before) + `<div class="code-blk"><div class="code-hdr"><span>${esc(lang)}</span><button class="copy-btn" type="button" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(body)}</code></pre></div>`;
+    }
+    const lines = part.split('\n');
+    let out = '', inList = false;
+    const closeList = () => { if(inList){ out += '</ul>'; inList = false; } };
+    for(const line of lines){
+      const hm = line.match(/^(#{1,3})\s+(.+)$/);
+      const lm = line.match(/^\s*[-*]\s+(.+)$/);
+      if(hm){ closeList(); out += `<h${hm[1].length}>${fmtInline(hm[2])}</h${hm[1].length}>`; }
+      else if(lm){ if(!inList){ out += '<ul>'; inList = true; } out += `<li>${fmtInline(lm[1])}</li>`; }
+      else if(line.trim() === ''){ closeList(); }
+      else { closeList(); out += `<p>${fmtInline(line)}</p>`; }
+    }
+    closeList();
+    return out;
+  }).join('');
+}
+function renderMarkdown(full){
+  let html = '', src = String(full || '');
+  while(src.includes('<think>')){
+    const s = src.indexOf('<think>');
+    if(s > 0) html += renderBlocks(src.slice(0, s));
+    const e = src.indexOf('</think>', s + 7);
+    if(e < 0){
+      html += `<details class="think" open><summary>Reasoning / Thinking...</summary><div class="think-body">${esc(src.slice(s + 7))}</div></details>`;
+      return html;
+    }
+    html += `<details class="think"><summary>Reasoning / Thinking</summary><div class="think-body">${esc(src.slice(s + 7, e))}</div></details>`;
+    src = src.slice(e + 8);
+  }
+  return html + renderBlocks(src);
+}
+</script>
+)HTML";
+
+static const char* kChatHtmlScript2 = R"HTML(<script>
 function renderFilters(){
   document.getElementById('filters').innerHTML = categories.map(c =>
     `<button class="chip ${activeCategory===c?'active':''}" onclick="setCat('${c}')">${c}</button>`
@@ -772,41 +1047,53 @@ function setCat(c){ activeCategory = c; renderFilters(); renderPresets(); }
 
 function renderPresets(){
   const q = (document.getElementById('search').value || '').trim().toLowerCase();
-  const list = allPresets.filter(p => {
-    if(activeCategory === 'Downloaded' && !p.downloaded) return false;
-    if(activeCategory === 'Latest' && !p.is_latest) return false;
-    if(activeCategory !== 'All' && activeCategory !== 'Downloaded' && activeCategory !== 'Latest' && p.category !== activeCategory) return false;
-    if(q && !(p.name.toLowerCase().includes(q) || (p.family||'').toLowerCase().includes(q) || p.category.toLowerCase().includes(q) || p.draft_label.toLowerCase().includes(q))) return false;
-    return true;
-  });
-  const pBox = document.getElementById('presets');
-  if(!list.length){ pBox.innerHTML = '<p style="color:#8b949e;font-size:13px">No matching models.</p>'; return; }
-  pBox.innerHTML = list.map(p => {
-    const sizeTxt = p.draft_mb > 0
-      ? `Main: ${fmtMB(p.main_mb)} &middot; Draft: ${fmtMB(p.draft_mb)} &middot; Total: ${fmtMB(p.total_mb)}`
-      : `Download: ${fmtMB(p.total_mb)}`;
-    const hasPartial = !p.downloaded && p.partial_mb > 0.5;
-    const btnCls = hasPartial ? 'p-btn resume' : 'p-btn';
-    const btnLabel = p.downloaded ? 'Load' : (hasPartial ? `Resume (${p.partial_mb.toFixed(0)} MB)` : `Download (${p.total_mb.toFixed(0)} MB)`);
-    const newTag = p.is_latest ? '<span class="tag tag-new">NEW</span>' : '';
-    const dlTag = p.downloaded ? '<span class="tag tag-ok">Downloaded</span>' : '';
-    const extraInfo = hasPartial ? ` &middot; On disk: ${p.partial_mb.toFixed(1)} MB / ${p.total_mb.toFixed(1)} MB` : '';
-    return `<div class="preset ${p.downloaded?'downloaded':''}">
-      <div class="p-info">
-        <div class="p-title" title="${esc(p.name)}">${esc(p.name)}</div>
-        <div class="p-tags">
-          ${newTag}
-          <span class="tag tag-cat">${esc(p.category)}</span>
-          <span class="tag">${p.ram_gb} GB RAM</span>
-          <span class="tag">${esc(p.quant)}</span>
-          <span class="tag">${esc(p.draft_label)}</span>
-          ${dlTag}
+  const cards = [];
+  if(activeCategory !== 'Local'){
+    for(const p of allPresets){
+      if(activeCategory === 'Downloaded' && !p.downloaded) continue;
+      if(activeCategory === 'Latest' && !p.is_latest) continue;
+      if(activeCategory !== 'All' && activeCategory !== 'Downloaded' && activeCategory !== 'Latest' && p.category !== activeCategory) continue;
+      if(q && !(p.name.toLowerCase().includes(q) || (p.family||'').toLowerCase().includes(q) || p.category.toLowerCase().includes(q) || p.draft_label.toLowerCase().includes(q))) continue;
+      const sizeTxt = p.draft_mb > 0
+        ? `Main: ${fmtMB(p.main_mb)} &middot; Draft: ${fmtMB(p.draft_mb)} &middot; Total: ${fmtMB(p.total_mb)}`
+        : `Download: ${fmtMB(p.total_mb)}`;
+      const hasPartial = !p.downloaded && p.partial_mb > 0.5;
+      const btnCls = hasPartial ? 'p-btn resume' : 'p-btn';
+      const btnLabel = p.downloaded ? 'Load' : (hasPartial ? `Resume (${p.partial_mb.toFixed(0)} MB)` : `Download (${p.total_mb.toFixed(0)} MB)`);
+      const newTag = p.is_latest ? '<span class="tag tag-new">NEW</span>' : '';
+      const dlTag = p.downloaded ? '<span class="tag tag-ok">Downloaded</span>' : '';
+      const extraInfo = hasPartial ? ` &middot; On disk: ${p.partial_mb.toFixed(1)} MB / ${p.total_mb.toFixed(1)} MB` : '';
+      const delBtn = (p.downloaded || hasPartial)
+        ? `<button class="p-btn del" ${isBusy?'disabled':''} onclick="deletePreset('${esc(p.id)}','${esc(p.name)}')">Delete</button>` : '';
+      cards.push(`<div class="preset ${p.downloaded?'downloaded':''}">
+        <div class="p-info">
+          <div class="p-title" title="${esc(p.name)}">${esc(p.name)}</div>
+          <div class="p-tags">${newTag}<span class="tag tag-cat">${esc(p.category)}</span><span class="tag">${p.ram_gb} GB RAM</span><span class="tag">${esc(p.quant)}</span><span class="tag">${esc(p.draft_label)}</span>${dlTag}</div>
+          <div class="p-size">${sizeTxt}${extraInfo}</div>
         </div>
-        <div class="p-size">${sizeTxt}${extraInfo}</div>
-      </div>
-      <button class="${btnCls}" ${isBusy?'disabled':''} onclick="loadPreset('${esc(p.id)}')">${btnLabel}</button>
-    </div>`;
-  }).join('');
+        <div class="p-actions">
+          <button class="${btnCls}" ${isBusy?'disabled':''} onclick="loadPreset('${esc(p.id)}')">${btnLabel}</button>${delBtn}
+        </div>
+      </div>`);
+    }
+  }
+  if(activeCategory === 'All' || activeCategory === 'Downloaded' || activeCategory === 'Local'){
+    for(const m of localModels){
+      if(q && !m.file.toLowerCase().includes(q)) continue;
+      cards.push(`<div class="preset downloaded">
+        <div class="p-info">
+          <div class="p-title" title="${esc(m.file)}">${esc(m.file)}</div>
+          <div class="p-tags"><span class="tag tag-local">Local GGUF</span><span class="tag tag-ok">On Disk</span></div>
+          <div class="p-size">Size: ${fmtMB(m.mb)}</div>
+        </div>
+        <div class="p-actions">
+          <button class="p-btn" ${isBusy?'disabled':''} onclick="loadLocal('${esc(m.file)}')">Load</button>
+          <button class="p-btn del" ${isBusy?'disabled':''} onclick="deleteLocal('${esc(m.file)}')">Delete</button>
+        </div>
+      </div>`);
+    }
+  }
+  document.getElementById('presets').innerHTML = cards.length ? cards.join('') : '<p style="color:#8b949e;font-size:13px">No matching models.</p>';
 }
 
 function updateProgress(dl){
@@ -822,26 +1109,29 @@ function updateProgress(dl){
     dl.phase === 'ready' ? `Ready: ${dl.preset_name}` :
     dl.phase === 'error' ? `Error: ${dl.message}` :
     `Downloading: ${dl.preset_name}`;
-  document.getElementById('prog-mb').textContent =
-    `${(dl.total_downloaded_mb||0).toFixed(1)} MB / ${(dl.total_mb||0).toFixed(1)} MB downloaded`;
-  document.getElementById('prog-speed').textContent =
-    dl.speed_mbps > 0.01 ? `${dl.speed_mbps.toFixed(1)} MB/s` : '';
+  document.getElementById('prog-mb').textContent = `${(dl.total_downloaded_mb||0).toFixed(1)} MB / ${(dl.total_mb||0).toFixed(1)} MB downloaded`;
+  document.getElementById('prog-speed').textContent = dl.speed_mbps > 0.01 ? `${dl.speed_mbps.toFixed(1)} MB/s` : '';
   document.getElementById('prog-file').textContent =
     dl.file_count > 0 && dl.current_file
       ? `File ${dl.file_index}/${dl.file_count}: ${dl.current_file} (${(dl.file_downloaded_mb||0).toFixed(1)} / ${(dl.file_total_mb||0).toFixed(1)} MB)`
       : (dl.message || '');
   const rem = Math.max(0, (dl.total_mb || 0) - (dl.total_downloaded_mb || 0));
-  document.getElementById('prog-eta').textContent =
-    dl.phase === 'downloading' ? fmtETA(rem, dl.speed_mbps) : '';
+  document.getElementById('prog-eta').textContent = dl.phase === 'downloading' ? fmtETA(rem, dl.speed_mbps) : '';
 }
 
 async function refreshInfo(){
   const d = await fetch('/api/info').then(r => r.json());
   document.getElementById('hw').textContent = d.summary + ' | ' + d.p_cores + ' P-Cores | ' + (d.ram_mb/1024).toFixed(0) + ' GB RAM';
   document.getElementById('active-model').textContent = d.loaded ? ('Active: ' + (d.active_model || 'Local model')) : 'No model loaded';
+  const db = document.getElementById('draft-badge');
+  if(d.loaded){
+    db.style.display = 'inline-block';
+    db.textContent = d.has_neural_draft ? (d.neural_auto_paused ? 'Draft: Auto N-gram' : 'Draft: 2-Stage Ready') : 'Draft: N-gram';
+  } else { db.style.display = 'none'; }
   document.getElementById('dl-status').textContent = d.status || '';
   isBusy = !!(d.download && d.download.busy);
   allPresets = d.presets || [];
+  localModels = d.local_models || [];
   if(!d.loaded) setup.style.display = 'block';
   updateProgress(d.download);
   renderFilters();
@@ -849,71 +1139,142 @@ async function refreshInfo(){
   if(isBusy && !pollTimer){
     pollTimer = setInterval(refreshInfo, 500);
   } else if(!isBusy && pollTimer){
-    clearInterval(pollTimer);
-    pollTimer = null;
+    clearInterval(pollTimer); pollTimer = null;
     if(d.download && d.download.phase === 'ready' && d.loaded){
       setTimeout(() => { if(!isBusy) setup.style.display = 'none'; }, 1200);
     }
   }
 }
 
-function toggleSetup(){ setup.style.display = (setup.style.display === 'block') ? 'none' : 'block'; }
+function toggleSetup(){ setup.style.display = (setup.style.display === 'block') ? 'none' : 'block'; if(setup.style.display==='block') settingsEl.style.display='none'; }
+function toggleSettings(){ settingsEl.style.display = (settingsEl.style.display === 'block') ? 'none' : 'block'; if(settingsEl.style.display==='block') setup.style.display='none'; }
 async function newChat(){ history = []; chat.innerHTML = ''; await fetch('/api/reset', {method:'POST'}); }
 async function loadPreset(id){
   if(isBusy) return;
   const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id), {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
-  if(r.ok){ refreshInfo(); }
+  if(r.ok) refreshInfo();
+}
+async function loadLocal(file){
+  if(isBusy) return;
+  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file), {method:'POST'}).then(x => x.json());
+  document.getElementById('dl-status').textContent = r.message || '';
+  if(r.ok) refreshInfo();
+}
+async function deletePreset(id, name){
+  if(isBusy || !confirm(`Delete downloaded files for ${name}?`)) return;
+  const r = await fetch('/api/delete_model?id=' + encodeURIComponent(id), {method:'POST'}).then(x => x.json());
+  document.getElementById('dl-status').textContent = r.message || '';
+  refreshInfo();
+}
+async function deleteLocal(file){
+  if(isBusy || !confirm(`Delete models/${file}?`)) return;
+  const r = await fetch('/api/delete_model?file=' + encodeURIComponent(file), {method:'POST'}).then(x => x.json());
+  document.getElementById('dl-status').textContent = r.message || '';
+  refreshInfo();
+}
+async function stopGen(){
+  if(!isGenerating) return;
+  await fetch('/api/stop', {method:'POST'}).catch(()=>{});
+  if(abortCtrl) abortCtrl.abort();
+}
+function setGenState(on){
+  isGenerating = on;
+  sendBtn.textContent = on ? 'Stop' : 'Send';
+  sendBtn.className = on ? 'send stop' : 'send';
+  sendBtn.type = on ? 'button' : 'submit';
+  sendBtn.onclick = on ? stopGen : null;
 }
 
 document.getElementById('f').onsubmit = async (e) => {
   e.preventDefault();
+  if(isGenerating) return;
   const q = inp.value.trim();
   if(!q) return;
   inp.value = '';
+  const cfg = getSettings();
   history.push({role:'user', content:q});
-  chat.innerHTML += `<div class="msg user">${esc(q)}</div>`;
+  chat.insertAdjacentHTML('beforeend', `<div class="msg user">${esc(q)}</div>`);
   const bot = document.createElement('div');
   bot.className = 'msg bot';
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'msg-body';
+  const statsEl = document.createElement('div');
+  statsEl.className = 'stats';
+  bot.appendChild(bodyEl);
+  bot.appendChild(statsEl);
   chat.appendChild(bot);
+
+  const reqMsgs = cfg.sys ? [{role:'system', content:cfg.sys}, ...history] : history;
+  abortCtrl = new AbortController();
+  setGenState(true);
   const t0 = performance.now();
-  let toks = 0, full = '';
-  const res = await fetch('/v1/chat/completions', {
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({model:'local', stream:true, messages:history})
-  });
-  if(!res.ok){
-    const err = await res.text();
-    bot.textContent = 'Error: ' + err;
-    return;
-  }
-  const reader = res.body.getReader(), dec = new TextDecoder();
-  while(true){
-    const {done, value} = await reader.read();
-    if(done) break;
-    for(const line of dec.decode(value).split('\n')){
-      if(!line.startsWith('data: ') || line.includes('[DONE]')) continue;
-      try {
-        const j = JSON.parse(line.slice(6));
-        const c = j.choices?.[0]?.delta?.content || '';
-        if(c){ toks++; full += c; bot.textContent = full; chat.scrollTop = chat.scrollHeight; }
-      } catch {}
+  let toks = 0, full = '', srvStats = null, buf = '';
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      signal: abortCtrl.signal,
+      body: JSON.stringify({
+        model:'local', stream:true, messages:reqMsgs,
+        max_tokens:cfg.max, temperature:cfg.temp, top_p:cfg.topp, draft_mode:cfg.draft
+      })
+    });
+    if(!res.ok){
+      bodyEl.textContent = 'Error: ' + await res.text();
+      setGenState(false); abortCtrl = null;
+      return;
     }
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    while(true){
+      const {done, value} = await reader.read();
+      if(done) break;
+      buf += dec.decode(value, {stream:true});
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for(const line of lines){
+        if(!line.startsWith('data: ') || line.includes('[DONE]')) continue;
+        try {
+          const j = JSON.parse(line.slice(6));
+          if(j.pcore_stats) srvStats = j.pcore_stats;
+          const c = j.choices?.[0]?.delta?.content || '';
+          if(c){
+            toks++; full += c;
+            bodyEl.innerHTML = renderMarkdown(full);
+            const sec = (performance.now() - t0) / 1000;
+            statsEl.textContent = `Generating... ${(toks / Math.max(sec, 0.05)).toFixed(1)} tok/s (${toks} tokens)`;
+            chat.scrollTop = chat.scrollHeight;
+          }
+        } catch {}
+      }
+    }
+  } catch (err) {
+    if(err && err.name !== 'AbortError') bodyEl.textContent = full || ('Error: ' + err);
   }
-  history.push({role:'assistant', content:full});
+  setGenState(false); abortCtrl = null;
+  if(full) history.push({role:'assistant', content:full});
   const sec = (performance.now() - t0) / 1000;
-  bot.innerHTML += `<div class="stats">&#9889; ${(toks / Math.max(sec, 0.01)).toFixed(1)} tok/s (${toks} tokens in ${sec.toFixed(1)}s)</div>`;
+  if(srvStats){
+    const tps = (srvStats.tok_per_sec || (toks / Math.max(sec, 0.01))).toFixed(1);
+    const hits = `${srvStats.draft_hits||0}/${srvStats.draft_proposed||0} draft hits`;
+    const note = srvStats.auto_paused ? ' · Auto N-gram' : (srvStats.cancelled ? ' · Stopped' : '');
+    statsEl.innerHTML = `&#9889; ${tps} tok/s &middot; ${srvStats.tokens||toks} tokens &middot; ${hits}${note}`;
+  } else {
+    statsEl.innerHTML = `&#9889; ${(toks / Math.max(sec, 0.01)).toFixed(1)} tok/s &middot; ${toks} tokens in ${sec.toFixed(1)}s`;
+  }
+  refreshInfo();
 };
+loadSettings();
 refreshInfo();
 </script></body></html>)HTML";
 
 inline std::string build_chat_html() {
     std::string html;
-    html.reserve(16384);
+    html.reserve(32768);
     html += kChatHtmlHead;
     html += kChatHtmlBody;
-    html += kChatHtmlScript;
+    html += kChatHtmlScript1;
+    html += kChatHtmlScript2;
     return html;
 }
 
@@ -956,9 +1317,12 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"p_cores\":" << hw.p_cores
+            os << "{\"version\":\"3.2\""
+               << ",\"p_cores\":" << hw.p_cores
                << ",\"ram_mb\":" << hw.total_ram_mb
                << ",\"loaded\":" << (engine.is_loaded() ? "true" : "false")
+               << ",\"has_neural_draft\":" << (engine.has_neural_draft() ? "true" : "false")
+               << ",\"neural_auto_paused\":" << (engine.neural_auto_paused() ? "true" : "false")
                << ",\"active_model\":\"" << json_escape(dl.active_model) << "\""
                << ",\"status\":\"" << json_escape(dl.status) << "\""
                << ",\"summary\":\"" << json_escape(hw.summary) << "\""
@@ -1007,12 +1371,25 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                << ",\"partial_mb\":" << fmt_num(bytes_to_mb(on_disk), 1)
                << "}";
         }
+        os << "],\"local_models\":[";
+        auto locals = scan_local_gguf_files();
+        for (size_t i = 0; i < locals.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"file\":\"" << json_escape(locals[i].file) << "\""
+               << ",\"mb\":" << fmt_num(bytes_to_mb(locals[i].bytes), 1)
+               << "}";
+        }
         os << "]}";
         res.set_content(os.str(), "application/json");
     });
 
     svr.Post("/api/reset", [&](const httplib::Request&, httplib::Response& res) {
         engine.reset_chat();
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    svr.Post("/api/stop", [&](const httplib::Request&, httplib::Response& res) {
+        engine.request_cancel();
         res.set_content("{\"ok\":true}", "application/json");
     });
 
@@ -1108,11 +1485,167 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         res.set_content("{\"ok\":true,\"started\":true,\"message\":\"Download started...\"}", "application/json");
     });
 
-    svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+    svr.Post("/api/load_local", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string file = req.get_param_value("file");
+        if (!is_safe_gguf_filename(file)) {
+            res.set_content("{\"ok\":false,\"message\":\"Invalid GGUF filename.\"}", "application/json");
+            return;
+        }
+        const std::string full_path = (std::filesystem::path("models") / file).string();
+        if (!is_file_complete(full_path)) {
+            res.set_content("{\"ok\":false,\"message\":\"Local model file not found.\"}", "application/json");
+            return;
+        }
+
+        std::lock_guard<std::mutex> wlock(worker_mu);
+        {
+            std::lock_guard<std::mutex> lock(dl.mu);
+            if (dl.busy) {
+                res.status = 409;
+                res.set_content("{\"ok\":false,\"message\":\"A download or model load is already in progress.\"}", "application/json");
+                return;
+            }
+            dl.busy = true;
+            dl.phase = "loading";
+            dl.preset_id = "";
+            dl.preset_name = file;
+            dl.current_file = file;
+            dl.file_index = 1;
+            dl.file_count = 1;
+            dl.file_downloaded_bytes = file_size_or_zero(full_path);
+            dl.file_total_bytes = dl.file_downloaded_bytes;
+            dl.total_downloaded_bytes = dl.file_downloaded_bytes;
+            dl.total_bytes = dl.file_downloaded_bytes;
+            dl.speed_mbps = 0.0;
+            dl.message = "Loading " + file + " into RAM...";
+            dl.status = dl.message;
+        }
+
+        if (worker.joinable()) worker.join();
+        worker = std::thread([&engine, &dl, full_path, file]() {
+            if (engine.load(full_path, "", engine.hardware(), 0, true)) {
+                std::lock_guard<std::mutex> lock(dl.mu);
+                dl.busy = false;
+                dl.phase = "ready";
+                dl.active_model = file;
+                dl.message = "Model loaded and ready!";
+                dl.status = "Active: " + file;
+            } else {
+                std::lock_guard<std::mutex> lock(dl.mu);
+                dl.busy = false;
+                dl.phase = "error";
+                dl.message = "Failed to load local model into RAM.";
+                dl.status = dl.message;
+            }
+        });
+
+        res.set_content("{\"ok\":true,\"started\":true,\"message\":\"Loading local model...\"}", "application/json");
+    });
+
+    svr.Post("/api/delete_model", [&](const httplib::Request& req, httplib::Response& res) {
+        namespace fs = std::filesystem;
+        std::lock_guard<std::mutex> wlock(worker_mu);
+        {
+            std::lock_guard<std::mutex> lock(dl.mu);
+            if (dl.busy) {
+                res.status = 409;
+                res.set_content("{\"ok\":false,\"message\":\"Cannot delete while downloading or loading.\"}", "application/json");
+                return;
+            }
+        }
+
+        const std::string id = req.get_param_value("id");
+        const std::string file = req.get_param_value("file");
+        std::error_code ec;
+
+        auto remove_with_part = [&](const std::string& p) {
+            if (fs::exists(p, ec)) fs::remove(p, ec);
+            if (fs::exists(p + ".part", ec)) fs::remove(p + ".part", ec);
+        };
+
+        if (!id.empty()) {
+            const ModelPreset* selected = nullptr;
+            for (const auto& p : get_presets()) {
+                if (p.id == id) { selected = &p; break; }
+            }
+            if (!selected) {
+                res.set_content("{\"ok\":false,\"message\":\"Unknown model preset.\"}", "application/json");
+                return;
+            }
+            const std::string loaded_name = fs::path(engine.model_name()).filename().string();
+            const std::string main_name = fs::path(selected->main_file).filename().string();
+            if (!loaded_name.empty() && loaded_name == main_name) {
+                engine.unload();
+                std::lock_guard<std::mutex> lock(dl.mu);
+                dl.active_model.clear();
+                dl.phase = "idle";
+                dl.status = "Model deleted. Select a model preset.";
+            }
+            remove_with_part(selected->main_file);
+            if (!selected->draft_file.empty()) {
+                bool shared = false;
+                for (const auto& other : get_presets()) {
+                    if (other.id == selected->id) continue;
+                    if (other.draft_file == selected->draft_file && is_file_complete(other.main_file)) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if (!shared) remove_with_part(selected->draft_file);
+            }
+            res.set_content("{\"ok\":true,\"message\":\"Deleted " + json_escape(selected->name) + ".\"}", "application/json");
+            return;
+        }
+
+        if (!file.empty()) {
+            if (!is_safe_gguf_filename(file)) {
+                res.set_content("{\"ok\":false,\"message\":\"Invalid GGUF filename.\"}", "application/json");
+                return;
+            }
+            const std::string full_path = (fs::path("models") / file).string();
+            if (!fs::exists(full_path, ec) && !fs::exists(full_path + ".part", ec)) {
+                res.set_content("{\"ok\":false,\"message\":\"File not found.\"}", "application/json");
+                return;
+            }
+            const std::string loaded_name = fs::path(engine.model_name()).filename().string();
+            if (!loaded_name.empty() && loaded_name == file) {
+                engine.unload();
+                std::lock_guard<std::mutex> lock(dl.mu);
+                dl.active_model.clear();
+                dl.phase = "idle";
+                dl.status = "Model deleted. Select a model preset.";
+            }
+            remove_with_part(full_path);
+            res.set_content("{\"ok\":true,\"message\":\"Deleted " + json_escape(file) + ".\"}", "application/json");
+            return;
+        }
+
+        res.set_content("{\"ok\":false,\"message\":\"Missing id or file parameter.\"}", "application/json");
+    });
+
+    auto set_cors = [](httplib::Response& res) {
+        res.set_header("Access-Control-Allow-Origin", "*");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    };
+
+    svr.Options("/v1/models", [set_cors](const httplib::Request&, httplib::Response& res) {
+        set_cors(res);
+        res.status = 204;
+    });
+
+    svr.Options("/v1/chat/completions", [set_cors](const httplib::Request&, httplib::Response& res) {
+        set_cors(res);
+        res.status = 204;
+    });
+
+    svr.Get("/v1/models", [set_cors](const httplib::Request&, httplib::Response& res) {
+        set_cors(res);
         res.set_content("{\"object\":\"list\",\"data\":[{\"id\":\"local\",\"object\":\"model\"}]}", "application/json");
     });
 
-    svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/chat/completions", [&, set_cors](const httplib::Request& req, httplib::Response& res) {
+        set_cors(res);
         if (!engine.is_loaded()) {
             res.status = 503;
             res.set_content("{\"error\":\"No model loaded. Please select a model in the browser.\"}", "application/json");
@@ -1125,22 +1658,77 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
             return;
         }
 
+        GenerationConfig cfg;
+        cfg.conf_threshold = conf_threshold;
+        cfg.max_tokens = std::clamp(static_cast<int>(extract_json_number(req.body, "max_tokens", 1024.0)), 1, 4096);
+        cfg.temperature = std::clamp(static_cast<float>(extract_json_number(req.body, "temperature", 0.0)), 0.0f, 2.0f);
+        cfg.top_p = std::clamp(static_cast<float>(extract_json_number(req.body, "top_p", 0.90)), 0.05f, 1.0f);
+        const bool stream = extract_json_bool(req.body, "stream", true);
+        const std::string dm = extract_json_string(req.body, "draft_mode", "auto");
+        if (dm == "ngram") cfg.draft_mode = DraftMode::NgramOnly;
+        else if (dm == "neural") cfg.draft_mode = DraftMode::Neural;
+        else if (dm == "off") cfg.draft_mode = DraftMode::Off;
+        else cfg.draft_mode = DraftMode::Auto;
+
+        if (!stream) {
+            std::string full_text;
+            auto stats = engine.generate_chat(messages, cfg, [&](const std::string& piece) {
+                full_text += piece;
+            });
+            std::ostringstream os;
+            os << "{\"id\":\"chatcmpl-pcore\",\"object\":\"chat.completion\",\"model\":\"local\","
+               << "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+               << json_escape(full_text) << "\"},\"finish_reason\":\"stop\"}],"
+               << "\"usage\":{\"prompt_tokens\":" << stats.prompt_tokens
+               << ",\"completion_tokens\":" << stats.tokens_generated
+               << ",\"total_tokens\":" << (stats.prompt_tokens + stats.tokens_generated) << "},"
+               << "\"pcore_stats\":{\"tokens\":" << stats.tokens_generated
+               << ",\"tok_per_sec\":" << fmt_num(stats.tok_per_sec, 2)
+               << ",\"ram_passes\":" << stats.ram_passes
+               << ",\"draft_hits\":" << stats.draft_hits
+               << ",\"draft_proposed\":" << stats.draft_proposed
+               << ",\"auto_paused\":" << (stats.neural_auto_paused ? "true" : "false")
+               << ",\"cancelled\":" << (stats.cancelled ? "true" : "false") << "}}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
         res.set_chunked_content_provider("text/event-stream",
-            [&engine, messages, conf_threshold](size_t, httplib::DataSink& sink) {
-                engine.generate_chat(messages, 512, conf_threshold, false, [&](const std::string& piece) {
+            [&engine, messages, cfg](size_t, httplib::DataSink& sink) {
+                auto stats = engine.generate_chat(messages, cfg, [&](const std::string& piece) {
+                    if (!sink.is_writable()) {
+                        engine.request_cancel();
+                        return;
+                    }
                     std::string chunk = "data: {\"choices\":[{\"delta\":{\"content\":\""
                                       + json_escape(piece) + "\"}}]}\n\n";
-                    sink.write(chunk.data(), chunk.size());
+                    if (!sink.write(chunk.data(), chunk.size())) {
+                        engine.request_cancel();
+                    }
                 });
-                const std::string done = "data: [DONE]\n\n";
-                sink.write(done.data(), done.size());
+                if (sink.is_writable()) {
+                    std::ostringstream st;
+                    st << "data: {\"choices\":[],\"pcore_stats\":{"
+                       << "\"tokens\":" << stats.tokens_generated
+                       << ",\"tok_per_sec\":" << fmt_num(stats.tok_per_sec, 2)
+                       << ",\"ram_passes\":" << stats.ram_passes
+                       << ",\"draft_hits\":" << stats.draft_hits
+                       << ",\"draft_proposed\":" << stats.draft_proposed
+                       << ",\"auto_paused\":" << (stats.neural_auto_paused ? "true" : "false")
+                       << ",\"cancelled\":" << (stats.cancelled ? "true" : "false")
+                       << "}}\n\n";
+                    const std::string s = st.str();
+                    sink.write(s.data(), s.size());
+                    const std::string done = "data: [DONE]\n\n";
+                    sink.write(done.data(), done.size());
+                }
                 sink.done();
                 return true;
             });
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.1 ready!\n";
+    std::cout << "  pcore-infer v3.2 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     std::cout << "===========================================================\n";

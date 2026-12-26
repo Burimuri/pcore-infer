@@ -5,6 +5,7 @@
 #include "zero_draft.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,24 @@ namespace pcore {
 struct ChatMessage {
     std::string role;
     std::string content;
+};
+
+enum class DraftMode {
+    Auto,
+    NgramOnly,
+    Neural,
+    Off
+};
+
+struct GenerationConfig {
+    int max_tokens = 1024;
+    float conf_threshold = 0.60f;
+    float temperature = 0.0f;
+    float top_p = 0.90f;
+    float repeat_penalty = 1.08f;
+    bool raw_mode = false;
+    DraftMode draft_mode = DraftMode::Auto;
+    std::atomic<bool>* cancel_flag = nullptr;
 };
 
 struct GenerationStats {
@@ -32,6 +52,8 @@ struct GenerationStats {
     int draft_hits = 0;
     int cached_prefix_tokens = 0;
     int prompt_tokens = 0;
+    bool cancelled = false;
+    bool neural_auto_paused = false;
 };
 
 struct SampleResult {
@@ -128,6 +150,11 @@ public:
         model_name_ = main_path;
         cached_tokens_.clear();
         n_past_draft_ = 0;
+        neural_eval_rounds_ = 0;
+        neural_draft_ms_ = 0.0;
+        neural_main_ms_ = 0.0;
+        neural_hits_total_ = 0;
+        auto_neural_paused_ = false;
         return true;
     }
 
@@ -141,9 +168,17 @@ public:
         clear_cache_unlocked();
     }
 
+    void request_cancel() {
+        cancel_requested_.store(true, std::memory_order_relaxed);
+    }
+
     bool has_neural_draft() const {
         std::lock_guard<std::mutex> lock(mu_);
         return ctx_draft_ != nullptr;
+    }
+    bool neural_auto_paused() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return auto_neural_paused_;
     }
     const HardwareProfile& hardware() const { return hw_; }
     void set_hardware(const HardwareProfile& hw) { hw_ = hw; }
@@ -152,7 +187,6 @@ public:
         return model_name_;
     }
 
-    // Multi-Turn Generierung mit automatischem KV-Cache Prefix-Caching
     GenerationStats generate_chat(
         const std::vector<ChatMessage>& messages,
         int max_tokens,
@@ -161,11 +195,38 @@ public:
         const std::function<void(const std::string&)>& on_token,
         std::vector<llama_token>* output_ids = nullptr)
     {
-        std::lock_guard<std::mutex> lock(mu_);
-        GenerationStats stats;
-        if (!ctx_main_ || messages.empty() || max_tokens <= 0) return stats;
+        GenerationConfig cfg;
+        cfg.max_tokens = max_tokens;
+        cfg.conf_threshold = conf_threshold;
+        cfg.raw_mode = raw_mode;
+        cfg.draft_mode = use_draft_ ? DraftMode::Neural : DraftMode::Off;
+        return generate_chat(messages, cfg, on_token, output_ids);
+    }
 
-        std::string formatted = format_chat(messages, raw_mode);
+    // Multi-turn generation with KV prefix caching, smart 2-stage drafting, sampling, and cancellation
+    GenerationStats generate_chat(
+        const std::vector<ChatMessage>& messages,
+        const GenerationConfig& cfg,
+        const std::function<void(const std::string&)>& on_token,
+        std::vector<llama_token>* output_ids = nullptr)
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        cancel_requested_.store(false, std::memory_order_relaxed);
+        GenerationStats stats;
+        if (!ctx_main_ || messages.empty() || cfg.max_tokens <= 0) return stats;
+
+        auto is_cancelled = [&]() {
+            return cancel_requested_.load(std::memory_order_relaxed) ||
+                   (cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed));
+        };
+
+        const bool use_sampling = (cfg.temperature > 0.01f);
+        const bool allow_ngram = !use_sampling && use_draft_ && (cfg.draft_mode != DraftMode::Off);
+        const bool allow_neural_cfg = allow_ngram && ctx_draft_ != nullptr &&
+            (cfg.draft_mode == DraftMode::Auto || cfg.draft_mode == DraftMode::Neural);
+        const bool allow_auto_gate = (cfg.draft_mode == DraftMode::Auto);
+
+        std::string formatted = format_chat(messages, cfg.raw_mode);
         std::vector<llama_token> tokens(formatted.size() + 64);
         int n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
                                       tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
@@ -178,7 +239,7 @@ public:
         tokens.resize(static_cast<size_t>(n_prompt));
         stats.prompt_tokens = n_prompt;
 
-        // 1. Prefix-Caching: Gemeinsamen Anfang mit dem KV-Cache finden
+        // 1. Prefix caching: find common prefix with KV cache
         int common_len = 0;
         int max_cmp = std::min(static_cast<int>(cached_tokens_.size()), n_prompt - 1);
         while (common_len < max_cmp && cached_tokens_[common_len] == tokens[common_len]) {
@@ -195,9 +256,9 @@ public:
         stats.cached_prefix_tokens = common_len;
 
         auto& history = tokens;
-        history.reserve(n_prompt + std::min(max_tokens, n_ctx_ - n_prompt));
+        history.reserve(n_prompt + std::min(cfg.max_tokens, n_ctx_ - n_prompt));
         ZeroModelDrafter zero_drafter;
-        if (use_draft_) {
+        if (allow_ngram) {
             for (size_t n = 3; n <= history.size(); ++n)
                 zero_drafter.observe(std::span<const llama_token>(history).first(n));
         }
@@ -205,12 +266,18 @@ public:
             on_token(token_to_str(t));
             if (output_ids) output_ids->push_back(t);
             history.push_back(t);
-            if (use_draft_) zero_drafter.observe(history);
+            if (allow_ngram) zero_drafter.observe(history);
             ++stats.tokens_generated;
         };
 
-        // 2. Chunked Prefill NUR für die neuen Tokens ab common_len
+        // 2. Chunked prefill only for new tokens starting at common_len
         for (int pos = common_len; pos < n_prompt; pos += n_batch_) {
+            if (is_cancelled()) {
+                clear_cache_unlocked();
+                stats.cancelled = true;
+                stats.neural_auto_paused = auto_neural_paused_;
+                return stats;
+            }
             int chunk = std::min(n_batch_, n_prompt - pos);
             batch_main_.n_tokens = 0;
             for (int i = 0; i < chunk; ++i) {
@@ -222,27 +289,38 @@ public:
             }
         }
 
-        llama_token current_tok = greedy(llama_get_logits_ith(ctx_main_, batch_main_.n_tokens - 1));
+        float* first_logits = llama_get_logits_ith(ctx_main_, batch_main_.n_tokens - 1);
+        llama_token current_tok = use_sampling
+            ? sample_top_p(first_logits, history, cfg.temperature, cfg.top_p, cfg.repeat_penalty)
+            : greedy(first_logits);
         std::vector<llama_token> guessed;
 
         int n_past_main = n_prompt;
         int adaptive_k = 6;
         auto t0 = std::chrono::high_resolution_clock::now();
 
-        // 3. Generierungsschleife (2-Stufen-Drafting + Confidence-Stop)
-        while (stats.tokens_generated < max_tokens) {
+        // 3. Generation loop (2-stage drafting with smart auto-gating + confidence stop)
+        while (stats.tokens_generated < cfg.max_tokens) {
+            if (is_cancelled()) {
+                stats.cancelled = true;
+                break;
+            }
             if (llama_vocab_is_eog(vocab_main_, current_tok)) break;
             if (n_past_main + 2 >= n_ctx_) break;
 
             emit(current_tok);
-            if (stats.tokens_generated >= max_tokens) break;
+            if (stats.tokens_generated >= cfg.max_tokens) break;
 
             int max_allowed = std::min(adaptive_k, std::max(0, n_ctx_ - n_past_main - 2));
             guessed.clear();
-            if (use_draft_ && max_allowed > 0) {
+            bool ran_neural_this_step = false;
+            double dt_draft_ms = 0.0;
+
+            if (allow_ngram && max_allowed > 0) {
                 zero_drafter.draft(history, static_cast<size_t>(max_allowed), guessed);
                 if (guessed.size() < 2) guessed.clear();
-                if (guessed.empty() && ctx_draft_) {
+                if (guessed.empty() && allow_neural_cfg && (!allow_auto_gate || !auto_neural_paused_)) {
+                    auto td0 = std::chrono::steady_clock::now();
                     int hist_len = static_cast<int>(history.size());
                     bool ok = true;
                     while (n_past_draft_ < hist_len) {
@@ -258,13 +336,14 @@ public:
                         n_past_draft_ += chunk;
                     }
                     if (ok) {
+                        ran_neural_this_step = true;
                         auto d_res = sample_conf(
                             llama_get_logits_ith(ctx_draft_, batch_draft_.n_tokens - 1));
                         for (int k = 0; k < max_allowed; ++k) {
                             if (d_res.token < 0 || d_res.token >= n_vocab_) break;
                             if (llama_vocab_is_eog(vocab_main_, d_res.token)) break;
                             if (vocab_draft_ && llama_vocab_is_eog(vocab_draft_, d_res.token)) break;
-                            if (d_res.prob < conf_threshold) break;
+                            if (d_res.prob < cfg.conf_threshold) break;
                             guessed.push_back(d_res.token);
                             if (k + 1 >= max_allowed || n_past_draft_ + 1 >= n_ctx_) break;
                             batch_draft_.n_tokens = 0;
@@ -274,6 +353,8 @@ public:
                             d_res = sample_conf(llama_get_logits_ith(ctx_draft_, 0));
                         }
                     }
+                    auto td1 = std::chrono::steady_clock::now();
+                    dt_draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
                 }
             }
 
@@ -283,24 +364,50 @@ public:
                 batch_add(batch_main_, guessed[i], n_past_main + 1 + static_cast<int>(i), true);
             }
             stats.draft_proposed += static_cast<int>(guessed.size());
+            auto tm0 = ran_neural_this_step ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (llama_decode(ctx_main_, batch_main_) != 0) {
                 clear_cache_unlocked();
                 return stats;
             }
+            double dt_main_ms = 0.0;
+            if (ran_neural_this_step) {
+                auto tm1 = std::chrono::steady_clock::now();
+                dt_main_ms = std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+            }
             stats.ram_passes++;
 
             int accepted = 0;
-            llama_token next_tok = greedy_penalized(llama_get_logits_ith(ctx_main_, 0), history);
+            llama_token next_tok = 0;
+            if (use_sampling) {
+                next_tok = sample_top_p(llama_get_logits_ith(ctx_main_, 0), history,
+                                        cfg.temperature, cfg.top_p, cfg.repeat_penalty);
+            } else {
+                next_tok = greedy_penalized(llama_get_logits_ith(ctx_main_, 0), history, cfg.repeat_penalty);
+                for (size_t i = 0; i < guessed.size(); ++i) {
+                    if (next_tok == guessed[i] && !llama_vocab_is_eog(vocab_main_, next_tok)) {
+                        accepted++;
+                        stats.draft_hits++;
+                        emit(next_tok);
+                        if (stats.tokens_generated >= cfg.max_tokens) break;
+                        next_tok = greedy_penalized(llama_get_logits_ith(ctx_main_, static_cast<int32_t>(i + 1)),
+                                                    history, cfg.repeat_penalty);
+                    } else {
+                        break;
+                    }
+                }
+            }
 
-            for (size_t i = 0; i < guessed.size(); ++i) {
-                if (next_tok == guessed[i] && !llama_vocab_is_eog(vocab_main_, next_tok)) {
-                    accepted++;
-                    stats.draft_hits++;
-                    emit(next_tok);
-                    if (stats.tokens_generated >= max_tokens) break;
-                    next_tok = greedy_penalized(llama_get_logits_ith(ctx_main_, static_cast<int32_t>(i + 1)), history);
-                } else {
-                    break;
+            if (allow_auto_gate && ran_neural_this_step && !auto_neural_paused_) {
+                neural_draft_ms_ += dt_draft_ms;
+                neural_main_ms_ += dt_main_ms;
+                neural_hits_total_ += accepted;
+                ++neural_eval_rounds_;
+                if (neural_eval_rounds_ >= 8) {
+                    const double avg_main = neural_main_ms_ / static_cast<double>(neural_eval_rounds_);
+                    const double saved_ms = static_cast<double>(neural_hits_total_) * avg_main;
+                    if (saved_ms < neural_draft_ms_ * 1.05) {
+                        auto_neural_paused_ = true;
+                    }
                 }
             }
 
@@ -322,13 +429,14 @@ public:
             current_tok = next_tok;
         }
 
-        // KV-Cache Zustand für den nächsten Chat-Turn merken
+        // Preserve KV cache state for the next chat turn (including after cancellation)
         history.resize(static_cast<size_t>(n_past_main));
         cached_tokens_ = std::move(history);
 
         auto t1 = std::chrono::high_resolution_clock::now();
         stats.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
         stats.tok_per_sec = (stats.elapsed_sec > 0.0) ? (stats.tokens_generated / stats.elapsed_sec) : 0.0;
+        stats.neural_auto_paused = auto_neural_paused_;
         return stats;
     }
 
@@ -353,6 +461,11 @@ private:
         n_vocab_draft_ = 0;
         cached_tokens_.clear();
         n_past_draft_ = 0;
+        neural_eval_rounds_ = 0;
+        neural_draft_ms_ = 0.0;
+        neural_main_ms_ = 0.0;
+        neural_hits_total_ = 0;
+        auto_neural_paused_ = false;
         model_name_.clear();
     }
 
@@ -427,14 +540,91 @@ private:
         return greedy_vocab(logits, n_vocab_);
     }
 
-    llama_token greedy_penalized(float* logits, std::span<const llama_token> history) const {
-        // Jede Ziel-Logit-Zeile wird genau einmal ausgewertet und danach verworfen.
-        for (llama_token id : history.last(std::min<size_t>(64, history.size()))) {
-            if (id >= 0 && id < n_vocab_) {
-                logits[id] = logits[id] > 0.0f ? logits[id] / 1.08f : logits[id] * 1.08f;
+    llama_token greedy_penalized(float* logits, std::span<const llama_token> history, float repeat_penalty = 1.08f) const {
+        if (repeat_penalty > 1.0f) {
+            for (llama_token id : history.last(std::min<size_t>(64, history.size()))) {
+                if (id >= 0 && id < n_vocab_) {
+                    logits[id] = logits[id] > 0.0f ? logits[id] / repeat_penalty : logits[id] * repeat_penalty;
+                }
             }
         }
         return greedy(logits);
+    }
+
+    llama_token sample_top_p(float* logits,
+                             std::span<const llama_token> history,
+                             float temp,
+                             float top_p,
+                             float repeat_penalty) const {
+        if (repeat_penalty > 1.0f) {
+            for (llama_token id : history.last(std::min<size_t>(64, history.size()))) {
+                if (id >= 0 && id < n_vocab_) {
+                    logits[id] = logits[id] > 0.0f ? logits[id] / repeat_penalty : logits[id] * repeat_penalty;
+                }
+            }
+        }
+        if (temp <= 0.01f) return greedy(logits);
+
+        float max_val = logits[0];
+        llama_token best_id = 0;
+        for (int32_t i = 1; i < n_vocab_; ++i) {
+            if (logits[i] > max_val) {
+                max_val = logits[i];
+                best_id = i;
+            }
+        }
+
+        const float cutoff = max_val - 12.0f * temp;
+        std::vector<std::pair<float, llama_token>> cands;
+        cands.reserve(128);
+        for (int32_t i = 0; i < n_vocab_; ++i) {
+            if (logits[i] >= cutoff) {
+                cands.push_back({logits[i], i});
+            }
+        }
+        if (cands.empty()) return best_id;
+
+        auto cmp = [](const auto& a, const auto& b) { return a.first > b.first; };
+        if (cands.size() > 128) {
+            std::partial_sort(cands.begin(), cands.begin() + 128, cands.end(), cmp);
+            cands.resize(128);
+        } else {
+            std::sort(cands.begin(), cands.end(), cmp);
+        }
+
+        const double inv_temp = 1.0 / static_cast<double>(temp);
+        std::vector<double> probs(cands.size());
+        double total = 0.0;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            double p = std::exp((static_cast<double>(cands[i].first) - static_cast<double>(max_val)) * inv_temp);
+            probs[i] = p;
+            total += p;
+        }
+        if (total <= 0.0) return best_id;
+
+        const double target_mass = static_cast<double>(std::clamp(top_p, 0.05f, 1.0f)) * total;
+        size_t keep = 0;
+        double cum = 0.0;
+        for (; keep < probs.size(); ++keep) {
+            cum += probs[keep];
+            if (cum >= target_mass) {
+                ++keep;
+                break;
+            }
+        }
+        if (keep == 0) keep = 1;
+        if (keep > probs.size()) keep = probs.size();
+
+        double cum_sum = 0.0;
+        for (size_t i = 0; i < keep; ++i) cum_sum += probs[i];
+        std::uniform_real_distribution<double> dist(0.0, cum_sum);
+        double r = dist(rng_);
+        double acc = 0.0;
+        for (size_t i = 0; i < keep; ++i) {
+            acc += probs[i];
+            if (r <= acc) return cands[i].second;
+        }
+        return cands[keep - 1].second;
     }
 
     SampleResult sample_conf(const float* src) const {
@@ -451,6 +641,8 @@ private:
     }
 
     mutable std::mutex mu_;
+    std::atomic<bool> cancel_requested_{false};
+    mutable std::mt19937 rng_{std::random_device{}()};
     HardwareProfile hw_;
     std::string model_name_;
     llama_model* model_main_ = nullptr;
@@ -468,6 +660,11 @@ private:
     int n_ctx_ = 4096;
     const int n_batch_ = 512;
     bool use_draft_ = true;
+    int neural_eval_rounds_ = 0;
+    double neural_draft_ms_ = 0.0;
+    double neural_main_ms_ = 0.0;
+    int neural_hits_total_ = 0;
+    bool auto_neural_paused_ = false;
 };
 
 } // namespace pcore

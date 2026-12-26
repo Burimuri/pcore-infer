@@ -761,7 +761,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.8.0 — Local AI</title>
+<title>pcore-infer v3.8.1 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -903,7 +903,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
     <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
-    <strong>&#9889; pcore-infer v3.8.0</strong>
+    <strong>&#9889; pcore-infer v3.8.1</strong>
     <span class="badge" id="hw">Loading...</span>
     <div class="mdl-wrap" id="mdl-wrap">
       <button type="button" class="mdl-btn" id="active-model-btn" onclick="toggleModelMenu(event)" title="Change active model or download new models">
@@ -1324,7 +1324,7 @@ function setGenState(on){
 
 document.getElementById('f').onsubmit = async (e) => {
   e.preventDefault();
-  if(isGenerating || isBusy) return;
+  if(isGenerating || isBusy || !activeModelName) return;
   const q = inp.value.trim();
   if(!q) return;
   inp.value = '';
@@ -1601,6 +1601,16 @@ function updateModelBtn(d){
   } else {
     btn.className = 'mdl-btn';
     txt.textContent = 'Select Model';
+  }
+  const lock = busy || !(d && d.loaded);
+  if(inp){
+    inp.disabled = lock;
+    inp.placeholder = busy
+      ? 'Loading model, please wait...'
+      : ((d && d.loaded) ? 'Type a message...' : 'Select a model to start chatting...');
+  }
+  if(sendBtn && !isGenerating){
+    sendBtn.disabled = lock;
   }
 }
 function toggleModelMenu(ev){
@@ -1931,7 +1941,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.8.0\""
+            os << "{\"version\":\"3.8.1\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"numa_nodes\":" << hw.numa_nodes
                << ",\"ram_mb\":" << hw.total_ram_mb
@@ -2433,6 +2443,14 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
 
     svr.Post("/v1/chat/completions", [&, set_cors](const httplib::Request& req, httplib::Response& res) {
         set_cors(res);
+        {
+            std::lock_guard<std::mutex> lock(dl.mu);
+            if (dl.busy) {
+                res.status = 409;
+                res.set_content("{\"error\":\"Model is currently loading/switching. Please wait a moment.\"}", "application/json");
+                return;
+            }
+        }
         if (!engine.is_loaded()) {
             res.status = 503;
             res.set_content("{\"error\":\"No model loaded. Please select a model in the browser.\"}", "application/json");
@@ -2556,7 +2574,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.8.0 ready!\n";
+    std::cout << "  pcore-infer v3.8.1 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

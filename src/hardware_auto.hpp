@@ -301,6 +301,56 @@ public:
         }
     }
 
+    static std::vector<uint32_t> read_gguf_u32_arr(const struct gguf_context* ctx, const std::string& key) {
+        std::vector<uint32_t> out;
+        const int64_t id = gguf_find_key(ctx, key.c_str());
+        if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY) return out;
+        const enum gguf_type et = gguf_get_arr_type(ctx, id);
+        const size_t n = gguf_get_arr_n(ctx, id);
+        const void* data = gguf_get_arr_data(ctx, id);
+        if (!data || n == 0) return out;
+        out.reserve(n);
+        if (et == GGUF_TYPE_UINT32) {
+            const auto* p = static_cast<const uint32_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i]);
+        } else if (et == GGUF_TYPE_INT32) {
+            const auto* p = static_cast<const int32_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i] > 0 ? static_cast<uint32_t>(p[i]) : 0u);
+        } else if (et == GGUF_TYPE_UINT64) {
+            const auto* p = static_cast<const uint64_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(static_cast<uint32_t>(p[i]));
+        } else if (et == GGUF_TYPE_INT64) {
+            const auto* p = static_cast<const int64_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i] > 0 ? static_cast<uint32_t>(p[i]) : 0u);
+        }
+        return out;
+    }
+
+    static std::vector<uint8_t> read_gguf_bool_arr(const struct gguf_context* ctx, const std::string& key) {
+        std::vector<uint8_t> out;
+        const int64_t id = gguf_find_key(ctx, key.c_str());
+        if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY) return out;
+        const enum gguf_type et = gguf_get_arr_type(ctx, id);
+        const size_t n = gguf_get_arr_n(ctx, id);
+        const void* data = gguf_get_arr_data(ctx, id);
+        if (!data || n == 0) return out;
+        out.reserve(n);
+        if (et == GGUF_TYPE_BOOL) {
+            const auto* p = static_cast<const bool*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i] ? 1u : 0u);
+        } else if (et == GGUF_TYPE_INT8 || et == GGUF_TYPE_UINT8) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i] ? 1u : 0u);
+        } else if (et == GGUF_TYPE_INT32) {
+            const auto* p = static_cast<const int32_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i] ? 1u : 0u);
+        } else if (et == GGUF_TYPE_UINT32) {
+            const auto* p = static_cast<const uint32_t*>(data);
+            for (size_t i = 0; i < n; ++i) out.push_back(p[i] ? 1u : 0u);
+        }
+        return out;
+    }
+
     static GgufLayout inspect_gguf(const std::string& path) {
         GgufLayout l;
         if (path.empty()) return l;
@@ -327,18 +377,39 @@ public:
             const uint32_t n_layer = read_gguf_u32(ctx, pfx + "block_count", 0);
             const uint32_t n_embd = read_gguf_u32(ctx, pfx + "embedding_length", 0);
             const uint32_t n_head = read_gguf_u32(ctx, pfx + "attention.head_count", 0);
-            const uint32_t n_head_kv = read_gguf_u32(ctx, pfx + "attention.head_count_kv", n_head);
+            const auto kv_arr = read_gguf_u32_arr(ctx, pfx + "attention.head_count_kv");
+            const uint32_t n_head_kv = !kv_arr.empty()
+                ? kv_arr.front()
+                : read_gguf_u32(ctx, pfx + "attention.head_count_kv", n_head);
             const uint32_t default_hd = (n_head > 0) ? (n_embd / n_head) : 0;
             const uint32_t hd_k = read_gguf_u32(ctx, pfx + "attention.key_length", default_hd);
             const uint32_t hd_v = read_gguf_u32(ctx, pfx + "attention.value_length", hd_k);
+            const uint32_t hd_k_swa = read_gguf_u32(ctx, pfx + "attention.key_length_swa", hd_k);
+            const uint32_t hd_v_swa = read_gguf_u32(ctx, pfx + "attention.value_length_swa", hd_v);
             const uint32_t expert_count = read_gguf_u32(ctx, pfx + "expert_count", 0);
             const uint32_t shared_kv = read_gguf_u32(ctx, pfx + "attention.shared_kv_layers", 0);
+            const uint32_t swa = read_gguf_u32(ctx, pfx + "attention.sliding_window", 0);
+            std::vector<uint8_t> swa_arr = read_gguf_bool_arr(ctx, pfx + "attention.sliding_window_pattern");
+            if (swa_arr.empty() && swa > 0 && n_layer > 0) {
+                const uint32_t swa_pat = read_gguf_u32(ctx, pfx + "attention.sliding_window_pattern", 0);
+                if (swa_pat > 1) {
+                    swa_arr.reserve(n_layer);
+                    for (uint32_t i = 0; i < n_layer; ++i) {
+                        swa_arr.push_back(((i + 1) % swa_pat != 0) ? 1u : 0u);
+                    }
+                }
+            }
 
             l.n_layer = static_cast<int>(n_layer);
             l.shared_kv_layers = shared_kv;
+            l.sliding_window = swa;
             l.n_head_kv = n_head_kv;
             l.head_dim_k = hd_k;
             l.head_dim_v = hd_v;
+            l.head_dim_k_swa = hd_k_swa;
+            l.head_dim_v_swa = hd_v_swa;
+            l.head_count_kv_arr = kv_arr;
+            l.is_swa_arr = std::move(swa_arr);
             l.is_moe = (expert_count > 0);
         }
 

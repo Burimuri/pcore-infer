@@ -1,25 +1,24 @@
-# pcore-infer v3.8.0 — Live Change-Model Switcher & Per-Chat Model Memory
+# pcore-infer v3.8.1 — Fix Gemma 4 31B / SWA Hybrid VRAM Offload & Model-Load Guard
 
-`pcore-infer v3.8.0` makes switching and downloading models seamless without restarting the app, and remembers the **last-used model** for every saved chat.
+`pcore-infer v3.8.1` fixes a critical KV-cache estimation bug that prevented models with array-valued `attention.head_count_kv` and sliding-window attention (notably **Gemma 4 31B IT**) from offloading layers to GPU VRAM in `Hybrid` mode, and blocks chat sends while a model switch is still loading.
 
 ## What's Changed
 
-### Live `Change Model` Quick Switcher (`src/web_server.hpp`)
-- **Clickable header model switcher:** Replaced the static `Active:` badge with a `Change Model` dropdown (`<Model> · Change ▾`). Switch to any downloaded preset or local GGUF file in one click without restarting, or open **`Browse / Download Models...`** to download new models.
-- **Active model highlighting in Models panel:** The currently loaded preset or local GGUF is highlighted with an `Active` badge and disabled `Active` button instead of `Load`.
-- **Live switching status:** Displays live loading/downloading progress directly on the header button and chat model bar, guards against switching while generating, and clamps GPU mode requests safely on CPU-only builds.
+### Per-Layer & Sliding-Window KV-Cache Estimation (`src/offload_plan.hpp`, `src/hardware_auto.hpp`)
+- **Array-valued `attention.head_count_kv` support:** Added `read_gguf_u32_arr()` so GGUF models storing per-layer KV head counts as arrays (e.g., Gemma 4 31B IT) are read accurately instead of falling back to `attention.head_count`.
+- **Sliding-window & SWA head-dim support:** Added `read_gguf_bool_arr()` for `attention.sliding_window_pattern` (plus integer pattern fallback), `attention.sliding_window`, `attention.key_length_swa`, and `attention.value_length_swa`. SWA layers are sized using `min(n_ctx, sliding_window + 512)` instead of full `n_ctx`.
+- **`shared_kv_layers` exclusion:** `estimate_kv_mb()` now counts only KV-owning layers (`n_layer - shared_kv_layers`).
+- **Impact:** Previously, `Gemma 4 31B IT` overestimated Q8_0 KV cache as ~16 GB, wiping out the 12 GB GPU budget and leaving ~7–8 GB of VRAM unused (~0.2–1.0 tok/s on CPU). Now `plan_hybrid()` fills the available GPU VRAM properly while keeping the 1,200 MB OS reserve.
 
-### Per-Chat Last-Used Model Memory (`src/web_server.hpp`)
-- **Remembers `lastModel` & `lastModelRef`:** Tracks `active_preset_id` and `active_model_file` in `/api/info`, and persists both `lastModel` and a reliable preset/local reference on every saved chat (backwards compatible with existing `chats.json` files).
-- **1-click switch / download banner:** Opening a saved chat never overwrites its saved model. If a different model is currently loaded, the chat bar displays `Last used: <model> · Active: <current>` with **`Switch to <model>`** (or **`Download <model>`** if missing) and **`Change Model`**.
-- **Optional auto-switch setting:** Added an opt-in checkbox in Settings (`Auto-switch to each chat's last-used model when opening a saved chat`, off by default so browsing history stays instant).
-- **Sidebar badges updated:** Shows each chat's **last-used model** first with a green badge, followed by any earlier/started models used in that chat.
-- **Assign on manual switch:** Manually switching models while a chat is open updates that chat's remembered model once loaded.
+### Model-Switch Send Guard (`src/web_server.hpp`)
+- **`POST /v1/chat/completions` returns `409 Conflict` while `dl.busy`:** Prevents prompts sent during a live model switch from queueing behind `engine.load()` or logging as `Local model`.
+- **UI input lock while loading/switching:** Disables the chat input and `Send` button (with `"Loading model, please wait..."` placeholder) while a model load or download is active, and guards against sending when no model is loaded.
 
 ### Release Packages
 - **`pcore-infer-windows-x64-vulkan.zip`**: Prebuilt Windows x64 **Vulkan GPU/iGPU** build (supports dynamic Hybrid, GPU-Only, and CPU-Only modes).
 - **`pcore-infer-windows-x64.zip`**: Prebuilt Windows x64 CPU-only build (`AVX2/FMA/F16C`).
 - **`pcore-infer-linux-x64.tar.gz`**: Prebuilt Linux x64 CPU-only build (`AVX2/FMA/F16C`).
 - **`SHA256SUMS.txt`**: SHA-256 checksums for all archives.
+
 
 

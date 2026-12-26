@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace pcore {
 
@@ -16,9 +17,14 @@ struct GgufLayout {
     bool is_moe = false;
     int n_layer = 0;
     uint32_t shared_kv_layers = 0;
+    uint32_t sliding_window = 0;
     uint32_t n_head_kv = 0;
     uint32_t head_dim_k = 0;
     uint32_t head_dim_v = 0;
+    uint32_t head_dim_k_swa = 0;
+    uint32_t head_dim_v_swa = 0;
+    std::vector<uint32_t> head_count_kv_arr;
+    std::vector<uint8_t> is_swa_arr;
     uint64_t file_bytes = 0;
     uint64_t layer_bytes = 0;   // sum of blk.* tensors
     uint64_t expert_bytes = 0;  // sum of blk.*.ffn_*_exps.weight tensors
@@ -45,14 +51,34 @@ inline uint64_t bytes_to_mib_ceil(uint64_t bytes) {
 }
 
 inline uint64_t estimate_kv_mb(const GgufLayout& l, int n_ctx, bool kv_q4) {
-    if (!l.ok || l.n_layer <= 0 || n_ctx <= 0 || l.n_head_kv == 0) {
+    if (!l.ok || l.n_layer <= 0 || n_ctx <= 0) {
         return 0;
     }
+    const int n_kv_layers = (l.shared_kv_layers < static_cast<uint32_t>(l.n_layer))
+        ? (l.n_layer - static_cast<int>(l.shared_kv_layers))
+        : l.n_layer;
     const double bpe = kv_q4 ? (18.0 / 32.0) : (34.0 / 32.0);
-    const double elems = static_cast<double>(l.n_layer)
-                       * static_cast<double>(n_ctx)
-                       * static_cast<double>(l.n_head_kv)
-                       * static_cast<double>(l.head_dim_k + l.head_dim_v);
+    // Match engine_core.hpp n_ubatch = 512 so SWA KV sizing stays conservative.
+    const uint64_t swa_ctx = (l.sliding_window > 0)
+        ? (std::min)(static_cast<uint64_t>(n_ctx), static_cast<uint64_t>(l.sliding_window) + uint64_t{512})
+        : static_cast<uint64_t>(n_ctx);
+
+    double elems = 0.0;
+    for (int il = 0; il < n_kv_layers; ++il) {
+        const size_t idx = static_cast<size_t>(il);
+        const uint32_t kv_h = (idx < l.head_count_kv_arr.size())
+            ? l.head_count_kv_arr[idx]
+            : l.n_head_kv;
+        if (kv_h == 0) continue;
+        const bool swa = (idx < l.is_swa_arr.size()) && (l.is_swa_arr[idx] != 0) && (l.sliding_window > 0);
+        const uint64_t layer_ctx = swa ? swa_ctx : static_cast<uint64_t>(n_ctx);
+        const uint32_t hd_k = (swa && l.head_dim_k_swa > 0) ? l.head_dim_k_swa : l.head_dim_k;
+        const uint32_t hd_v = (swa && l.head_dim_v_swa > 0) ? l.head_dim_v_swa : l.head_dim_v;
+        elems += static_cast<double>(layer_ctx)
+               * static_cast<double>(kv_h)
+               * static_cast<double>(hd_k + hd_v);
+    }
+    if (elems <= 0.0) return 0ULL;
     const double mib = (elems * bpe) / (1024.0 * 1024.0);
     return (mib <= 0.0) ? 0ULL : static_cast<uint64_t>(mib + 0.999);
 }

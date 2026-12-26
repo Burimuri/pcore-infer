@@ -110,6 +110,7 @@ public:
         k_cache_.resize(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq_len * kv_dim);
         v_cache_.resize(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq_len * kv_dim);
 
+        rope_cache_.init(cfg_.max_seq_len, cfg_.head_dim, cfg_.rope_theta);
         pool_ = std::make_unique<ThreadPool>(n_threads);
         return true;
     }
@@ -213,8 +214,8 @@ private:
                 if (lw.bq) add_bias(q, lw.bq, dim);
                 if (lw.bk) add_bias(k, lw.bk, kv_dim);
                 if (lw.bv) add_bias(vc + start + t * kv_dim, lw.bv, kv_dim);
-                apply_rope(q, cfg_.n_heads, cfg_.head_dim, pos + t, cfg_.rope_theta);
-                apply_rope(k, cfg_.n_kv_heads, cfg_.head_dim, pos + t, cfg_.rope_theta);
+                apply_rope(q, cfg_.n_heads, cfg_.head_dim, pos + t, rope_cache_);
+                apply_rope(k, cfg_.n_kv_heads, cfg_.head_dim, pos + t, rope_cache_);
                 attention(q, xb_.data() + t * dim, kc, vc, pos + t);
             }
             project(*pool_, q_.data(), lw.wo, xb_.data(), dim, dim, count);
@@ -268,6 +269,7 @@ private:
     const TensorInfo* output_norm_ = nullptr;
     const TensorInfo* output_w_ = nullptr;
     std::vector<LayerWeights> layers_;
+    RopeCache rope_cache_;
     std::unique_ptr<ThreadPool> pool_;
 
     std::vector<float> x_, xb_, q_, att_, hb_, hb2_, logits_;

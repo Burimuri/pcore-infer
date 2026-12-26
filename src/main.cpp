@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     bool use_draft = true;
     bool force_cpu = false;
     bool cli_mode = false;
+    bool kv_q4 = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -40,6 +41,7 @@ int main(int argc, char** argv) {
             else if (dm == "off") { draft_mode = pcore::DraftMode::Off; use_draft = false; }
         }
         else if (arg == "--no-draft") { use_draft = false; draft_mode = pcore::DraftMode::Off; }
+        else if (arg == "--kv-q4") kv_q4 = true;
         else if (arg == "--cpu-only") force_cpu = true;
         else if (arg == "--cli") cli_mode = true;
     }
@@ -47,7 +49,7 @@ int main(int argc, char** argv) {
     auto hw = pcore::HardwareAuto::detect(force_cpu);
     bool pinned = CpuTopology::pin_process_to_p_cores();
 
-    std::cout << "=== pcore-infer v3.2 ===\n";
+    std::cout << "=== pcore-infer v3.3 ===\n";
     std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
               << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB\n";
     std::cout << "Strategy : " << hw.summary << "\n";
@@ -56,7 +58,7 @@ int main(int argc, char** argv) {
     engine.set_hardware(hw);
 
     if (!model_path.empty()) {
-        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft)) {
+        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4)) {
             std::cerr << "Error: Failed to load model.\n";
             return 1;
         }

@@ -16,6 +16,9 @@
     #include <fstream>
     #include <sched.h>
     #include <string>
+#elif defined(__APPLE__)
+    #include <pthread.h>
+    #include <sys/sysctl.h>
 #endif
 
 struct CpuCoreInfo {
@@ -68,14 +71,45 @@ public:
                 if (!cores.empty()) return cores;
             }
         }
+#elif defined(__APPLE__)
+        int p_cores = 0;
+        size_t len = sizeof(p_cores);
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &len, nullptr, 0) != 0 || p_cores <= 0) {
+            len = sizeof(p_cores);
+            if (sysctlbyname("hw.physicalcpu", &p_cores, &len, nullptr, 0) != 0 || p_cores <= 0) {
+                p_cores = static_cast<int>(std::thread::hardware_concurrency());
+            }
+        }
+        p_cores = std::max(1, p_cores);
+        for (int i = 0; i < p_cores; ++i) {
+            cores.push_back({i, 1, true});
+        }
+        return cores;
 #endif
-        // Fallback: Physische Kerne schätzen (Halbe Hardware-Concurrency bei SMT)
+        // Fallback: estimate physical cores (half hardware_concurrency for SMT)
         unsigned int hw = std::thread::hardware_concurrency();
         int phys = std::max(1, static_cast<int>(hw > 2 ? hw / 2 : hw));
         for (int i = 0; i < phys; ++i) {
             cores.push_back({i * 2, 1, true});
         }
         return cores;
+    }
+
+    static int total_physical_cores() {
+#if defined(_WIN32)
+        auto cores = detect();
+        return std::max(1, static_cast<int>(cores.size()));
+#elif defined(__APPLE__)
+        int phys = 0;
+        size_t len = sizeof(phys);
+        if (sysctlbyname("hw.physicalcpu", &phys, &len, nullptr, 0) == 0 && phys > 0) {
+            return phys;
+        }
+        return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+#else
+        unsigned int hw = std::thread::hardware_concurrency();
+        return std::max(1, static_cast<int>(hw > 2 ? hw / 2 : hw));
+#endif
     }
 
     static bool pin_process_to_p_cores() {
@@ -101,6 +135,8 @@ public:
         }
         if (added == 0) return false;
         return sched_setaffinity(0, sizeof(set), &set) == 0;
+#elif defined(__APPLE__)
+        return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
 #else
         return false;
 #endif

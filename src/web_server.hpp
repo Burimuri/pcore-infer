@@ -759,7 +759,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v3.2 — Local AI</title>
+<title>pcore-infer v3.3 — Local AI</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0d1117;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100vh}
@@ -840,7 +840,7 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
-    <strong>&#9889; pcore-infer v3.2</strong>
+    <strong>&#9889; pcore-infer v3.3</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
@@ -868,6 +868,13 @@ static const char* kChatHtmlBody = R"HTML(<body>
         <option value="off">Off</option>
       </select>
       <span class="s-hint">Auto pauses neural drafting on MoEs if slower.</span>
+    </label>
+    <label class="s-field">KV-Cache Quant
+      <select id="s-kv" onchange="saveSettings()">
+        <option value="q8">Q8_0 (Default)</option>
+        <option value="q4">Q4_0 (Half RAM)</option>
+      </select>
+      <span class="s-hint">Applies on next model load.</span>
     </label>
     <label class="s-field">Max Tokens
       <input id="s-max" type="number" min="128" max="4096" step="64" onchange="saveSettings()"/>
@@ -918,7 +925,7 @@ let isBusy = false;
 let isGenerating = false;
 let abortCtrl = null;
 let pollTimer = null;
-const SETTINGS_KEY = 'pcore_settings_v32';
+const SETTINGS_KEY = 'pcore_settings_v33';
 const categories = ['All','Latest','Fast','Balanced','Large','Coding','Reasoning','MoE','Downloaded','Local'];
 const chat = document.getElementById('chat');
 const inp = document.getElementById('inp');
@@ -927,10 +934,11 @@ const settingsEl = document.getElementById('settings');
 const sendBtn = document.getElementById('send-btn');
 
 function loadSettings(){
-  let s = {sys:'', draft:'auto', max:1024, temp:0.0, topp:0.9};
+  let s = {sys:'', draft:'auto', kv:'q8', max:1024, temp:0.0, topp:0.9};
   try { Object.assign(s, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch {}
   document.getElementById('s-sys').value = s.sys || '';
   document.getElementById('s-draft').value = s.draft || 'auto';
+  document.getElementById('s-kv').value = (s.kv === 'q4') ? 'q4' : 'q8';
   document.getElementById('s-max').value = Math.max(128, Math.min(4096, Number(s.max) || 1024));
   document.getElementById('s-temp').value = Math.max(0, Math.min(1.2, Number(s.temp) || 0));
   document.getElementById('s-topp').value = Math.max(0.1, Math.min(1.0, Number(s.topp) || 0.9));
@@ -941,6 +949,7 @@ function getSettings(){
   return {
     sys: document.getElementById('s-sys').value.trim(),
     draft: document.getElementById('s-draft').value,
+    kv: document.getElementById('s-kv').value,
     max: Math.max(128, Math.min(4096, parseInt(document.getElementById('s-max').value, 10) || 1024)),
     temp: parseFloat(document.getElementById('s-temp').value) || 0,
     topp: parseFloat(document.getElementById('s-topp').value) || 0.9
@@ -1151,13 +1160,15 @@ function toggleSettings(){ settingsEl.style.display = (settingsEl.style.display 
 async function newChat(){ history = []; chat.innerHTML = ''; await fetch('/api/reset', {method:'POST'}); }
 async function loadPreset(id){
   if(isBusy) return;
-  const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id), {method:'POST'}).then(x => x.json());
+  const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
+  const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id) + kv, {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
   if(r.ok) refreshInfo();
 }
 async function loadLocal(file){
   if(isBusy) return;
-  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file), {method:'POST'}).then(x => x.json());
+  const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
+  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file) + kv, {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
   if(r.ok) refreshInfo();
 }
@@ -1317,10 +1328,11 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.2\""
+            os << "{\"version\":\"3.3\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"ram_mb\":" << hw.total_ram_mb
                << ",\"loaded\":" << (engine.is_loaded() ? "true" : "false")
+               << ",\"kv_q4\":" << (engine.is_kv_q4() ? "true" : "false")
                << ",\"has_neural_draft\":" << (engine.has_neural_draft() ? "true" : "false")
                << ",\"neural_auto_paused\":" << (engine.neural_auto_paused() ? "true" : "false")
                << ",\"active_model\":\"" << json_escape(dl.active_model) << "\""
@@ -1430,8 +1442,9 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         }
 
         if (worker.joinable()) worker.join();
+        const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
         const ModelPreset preset = *selected;
-        worker = std::thread([&engine, &dl, preset]() {
+        worker = std::thread([&engine, &dl, preset, kv_q4]() {
             const bool has_draft = !preset.draft_file.empty();
             const int file_count = has_draft ? 2 : 1;
             const uint64_t grand_total = preset.main_bytes + preset.draft_bytes;
@@ -1466,7 +1479,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 dl.status = dl.message;
             }
 
-            if (engine.load(preset.main_file, preset.draft_file, engine.hardware(), 0, true)) {
+            if (engine.load(preset.main_file, preset.draft_file, engine.hardware(), 0, true, kv_q4)) {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "ready";
@@ -1487,6 +1500,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
 
     svr.Post("/api/load_local", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string file = req.get_param_value("file");
+        const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
         if (!is_safe_gguf_filename(file)) {
             res.set_content("{\"ok\":false,\"message\":\"Invalid GGUF filename.\"}", "application/json");
             return;
@@ -1522,8 +1536,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         }
 
         if (worker.joinable()) worker.join();
-        worker = std::thread([&engine, &dl, full_path, file]() {
-            if (engine.load(full_path, "", engine.hardware(), 0, true)) {
+        worker = std::thread([&engine, &dl, full_path, file, kv_q4]() {
+            if (engine.load(full_path, "", engine.hardware(), 0, true, kv_q4)) {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "ready";
@@ -1728,7 +1742,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.2 ready!\n";
+    std::cout << "  pcore-infer v3.3 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     std::cout << "===========================================================\n";

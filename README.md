@@ -4,11 +4,11 @@ Local LLM chat for GGUF models in C++20. **`pcore-infer`** provides a browser ch
 
 ## Download Prebuilt CPU Binaries
 
-Go to [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) and download the **archive for your operating system** (not "Source code"). Each archive includes `pcore-infer`, `pcore-core`, this README, and third-party license notices — no model weights are included. On Windows, extract the ZIP and follow the model and launch steps below inside the extracted folder; run `.\pcore-infer.exe` instead of `.\build\Release\pcore-infer.exe`. SHA-256 checksums are attached to each release (`SHA256SUMS.txt`).
+Go to [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) and download the **archive for your operating system** (not "Source code"). Each archive includes `pcore-infer`, `pcore-core`, this README, and third-party license notices — no model weights are included. On Windows, choose `pcore-infer-windows-x64.zip` (CPU AVX2/FMA) or **`pcore-infer-windows-x64-vulkan.zip`** (GPU/iGPU hybrid acceleration via Vulkan), extract the ZIP, and run `.\pcore-infer.exe` inside the extracted folder. SHA-256 checksums are attached to each release (`SHA256SUMS.txt`).
 
 ## Quick Start: Windows (CPU)
 
-Prerequisites: x64 PC, C++20 compiler (e.g. Visual Studio 2022 with "Desktop development with C++"), CMake, Git, and a compatible GGUF model. The standalone engine compiles with AVX2/FMA on x86. An internet connection is required on the first CMake configure unless the [dependencies](third_party/README.md) are already staged locally.
+Prerequisites: x64 PC, C++20 compiler (e.g. Visual Studio 2022 with "Desktop development with C++"), CMake, Git, and a compatible GGUF model. The standalone engine compiles with AVX2/FMA/F16C on x86. An internet connection is required on the first CMake configure unless the [dependencies](third_party/README.md) are already staged locally.
 
 In PowerShell inside the cloned repository directory:
 
@@ -22,6 +22,16 @@ curl.exe -fL 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/mai
 
 The server listens on `127.0.0.1:8080`. Open `http://localhost:8080` in your browser. The paths above apply to multi-config generators such as Visual Studio; with single-config generators like Ninja (`-DCMAKE_BUILD_TYPE=Release`), binaries are placed directly in `build/`. Models and local builds are **not** included in this repository. The example model download is approximately 1 GB; model licenses are listed on the respective [model page](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF).
 
+## Quick Start: macOS (Apple Silicon M1–M5, Metal)
+
+CMake enables **Apple Metal** with embedded shaders (`GGML_METAL_EMBED_LIBRARY=ON`) automatically on macOS — no Vulkan SDK required. `pcore-infer` offloads the full model and draft onto Unified Memory (`ngl=999`, zero-copy `mmap` without `mlock`) and detects exact P-cores (`hw.perflevel0.physicalcpu` + `QOS_CLASS_USER_INTERACTIVE`), while `pcore-core` accelerates `Q4_0` and `Q8_0` with **ARM NEON** and hardware FP16:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target pcore-infer pcore-core -j
+./build/pcore-infer
+```
+
 ### CLI and Streaming API
 
 ```powershell
@@ -34,6 +44,7 @@ The server listens on `127.0.0.1:8080`. Open `http://localhost:8080` in your bro
 | `-p`, `-n` | CLI prompt and maximum number of new tokens to generate |
 | `-c`, `--port` | Context size and local HTTP server port |
 | `--cpu-only` | Disable GPU offloading |
+| `--kv-q4` | Use `Q4_0` KV-cache instead of `Q8_0` (halves KV RAM for long contexts) |
 | `--no-draft` | Disable all draft proposals (equivalent to `--draft-mode off`) |
 | `--draft-mode` | Drafting mode: `auto` (default, pauses neural draft if slower), `ngram`, `neural`, or `off` |
 | `--temp`, `--top-p` | Sampling temperature (default `0.0` = lossless greedy + drafting) and nucleus Top-P (default `0.90`) |

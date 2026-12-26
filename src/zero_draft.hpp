@@ -12,6 +12,8 @@ namespace pcore {
 // Merkt sich Fortsetzungen für die letzten zwei bis vier Tokens.
 class ZeroModelDrafter {
 public:
+    void clear() { next_token_.clear(); }
+
     void observe(std::span<const int32_t> history) {
         size_t n = history.size();
         if (n < 3) return;

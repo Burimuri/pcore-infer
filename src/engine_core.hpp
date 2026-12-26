@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -32,6 +34,42 @@ enum class DraftMode {
     Off
 };
 
+enum class QualityPreset {
+    Fast,
+    Balanced,
+    Max
+};
+
+inline bool parse_quality(const std::string& raw, QualityPreset& out) {
+    std::string s;
+    s.reserve(raw.size());
+    for (unsigned char c : raw) {
+        s.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (s == "fast") {
+        out = QualityPreset::Fast;
+        return true;
+    }
+    if (s == "balanced") {
+        out = QualityPreset::Balanced;
+        return true;
+    }
+    if (s == "max" || s == "max_quality" || s == "quality") {
+        out = QualityPreset::Max;
+        return true;
+    }
+    return false;
+}
+
+inline const char* quality_name(QualityPreset q) {
+    switch (q) {
+        case QualityPreset::Fast:     return "fast";
+        case QualityPreset::Balanced: return "balanced";
+        case QualityPreset::Max:      return "max";
+    }
+    return "balanced";
+}
+
 struct GenerationConfig {
     int max_tokens = 1024;
     float conf_threshold = 0.60f;
@@ -39,9 +77,27 @@ struct GenerationConfig {
     float top_p = 0.90f;
     float repeat_penalty = 1.08f;
     bool raw_mode = false;
+    bool disable_thinking = false;
     DraftMode draft_mode = DraftMode::Auto;
     std::atomic<bool>* cancel_flag = nullptr;
 };
+
+inline void apply_quality(GenerationConfig& cfg, QualityPreset q) {
+    switch (q) {
+        case QualityPreset::Fast:
+            cfg.conf_threshold = 0.45f;
+            cfg.max_tokens = (std::min)(cfg.max_tokens, 512);
+            cfg.disable_thinking = true;
+            break;
+        case QualityPreset::Balanced:
+            break;
+        case QualityPreset::Max:
+            cfg.conf_threshold = 0.75f;
+            cfg.max_tokens = (std::min)(4096, (std::max)(cfg.max_tokens, 2048));
+            cfg.disable_thinking = false;
+            break;
+    }
+}
 
 struct GenerationStats {
     int tokens_generated = 0;
@@ -80,7 +136,11 @@ public:
     {
         std::lock_guard<std::mutex> lock(mu_);
         unload_unlocked();
-        hw_ = hw;
+        last_main_ = main_path;
+        last_draft_ = draft_path;
+        last_ctx_override_ = ctx_override;
+        last_enable_draft_ = enable_draft;
+        last_kv_q4_ = kv_q4;
         n_ctx_ = (ctx_override > 0) ? ctx_override : hw.recommended_ctx;
         use_draft_ = enable_draft;
         kv_q4_ = kv_q4;
@@ -93,39 +153,71 @@ public:
         });
 #endif
 
+        HardwareProfile planned = hw;
+        HardwareAuto::plan_offload(planned, main_path, (enable_draft ? draft_path : ""), n_ctx_, kv_q4);
+        {
+            std::lock_guard<std::mutex> hlock(hw_mu_);
+            hw_ = planned;
+            last_error_.clear();
+        }
+        if (!planned.offload_detail.empty()) {
+            std::cerr << "[pcore] " << planned.offload_detail << "\n";
+        }
+        if (!planned.warning.empty()) {
+            std::cerr << "[pcore] " << planned.warning << "\n";
+        }
+
         llama_model_params mparams = llama_model_default_params();
-        mparams.n_gpu_layers = hw.recommended_ngl_main;
+        mparams.n_gpu_layers = planned.recommended_ngl_main;
 #if defined(__APPLE__)
         // Unified Memory on Apple Silicon: mmap is zero-copy; mlock risks memory pressure/swap.
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 #else
-        mparams.load_mode = (hw.avail_ram_mb > 12000) ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
+        mparams.load_mode = (planned.avail_ram_mb > 12000) ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
 #endif
 
         static llama_model_tensor_buft_override moe_overrides[] = {
-            { "\\.ffn_.*_exps\\.", ggml_backend_cpu_buffer_type() },
+            { "blk\\..*\\.ffn_.*_exps\\.weight", ggml_backend_cpu_buffer_type() },
             { nullptr, nullptr }
         };
-        if (hw.use_moe_cpu_override) {
+        if (planned.use_moe_cpu_override) {
             mparams.tensor_buft_overrides = moe_overrides;
         }
 
         model_main_ = llama_model_load_from_file(main_path.c_str(), mparams);
-        if (!model_main_) return false;
+        if (!model_main_) {
+            const std::string err = (planned.compute_mode == ComputeMode::GPU_ONLY)
+                ? "GPU-only load failed (likely out of VRAM). Switch to Hybrid mode."
+                : "Failed to load model.";
+            {
+                std::lock_guard<std::mutex> hlock(hw_mu_);
+                last_error_ = err;
+            }
+            std::cerr << "[pcore] " << err << "\n";
+            return false;
+        }
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = static_cast<uint32_t>(n_ctx_);
         cparams.n_batch = static_cast<uint32_t>(n_batch_);
         cparams.n_ubatch = 512;
-        cparams.n_threads = hw.p_cores;
-        cparams.n_threads_batch = hw.p_cores;
+        cparams.n_threads = planned.p_cores;
+        cparams.n_threads_batch = planned.p_cores;
         cparams.type_k = kv_q4_ ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
         cparams.type_v = kv_q4_ ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
         ctx_main_ = llama_init_from_model(model_main_, cparams);
         if (!ctx_main_) {
+            const std::string err = (planned.compute_mode == ComputeMode::GPU_ONLY)
+                ? "GPU-only context allocation failed (likely out of VRAM). Switch to Hybrid mode."
+                : "Failed to allocate model context.";
             unload_unlocked();
+            {
+                std::lock_guard<std::mutex> hlock(hw_mu_);
+                last_error_ = err;
+            }
+            std::cerr << "[pcore] " << err << "\n";
             return false;
         }
 
@@ -134,7 +226,7 @@ public:
 
         if (use_draft_ && !draft_path.empty()) {
             llama_model_params d_mparams = llama_model_default_params();
-            d_mparams.n_gpu_layers = hw.recommended_ngl_draft;
+            d_mparams.n_gpu_layers = planned.recommended_ngl_draft;
             d_mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 
             model_draft_ = llama_model_load_from_file(draft_path.c_str(), d_mparams);
@@ -142,8 +234,8 @@ public:
                 const llama_vocab* v_draft = llama_model_get_vocab(model_draft_);
                 if (vocabs_compatible(vocab_main_, v_draft)) {
                     llama_context_params dparams = cparams;
-                    dparams.n_threads = hw.draft_threads;
-                    dparams.n_threads_batch = hw.draft_threads;
+                    dparams.n_threads = planned.draft_threads;
+                    dparams.n_threads_batch = planned.draft_threads;
                     ctx_draft_ = llama_init_from_model(model_draft_, dparams);
                     if (ctx_draft_) {
                         vocab_draft_ = v_draft;
@@ -159,6 +251,16 @@ public:
             }
         }
 
+        const char* tmpl = llama_model_chat_template(model_main_, nullptr);
+        const bool think_cap = (tmpl != nullptr) &&
+            (std::strstr(tmpl, "<think>") != nullptr || std::strstr(tmpl, "enable_thinking") != nullptr);
+        std::string fname = std::filesystem::path(main_path).filename().string();
+        for (char& ch : fname) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        think_capable_.store(think_cap, std::memory_order_relaxed);
+        qwen3_soft_switch_.store(think_cap && fname.find("qwen3") != std::string::npos, std::memory_order_relaxed);
+
         batch_main_ = llama_batch_init(n_batch_, 0, 1);
         if (ctx_draft_) batch_draft_ = llama_batch_init(n_batch_, 0, 1);
         model_name_ = main_path;
@@ -172,6 +274,24 @@ public:
         neural_hits_total_ = 0;
         auto_neural_paused_ = false;
         return true;
+    }
+
+    bool reload(const HardwareProfile& hw) {
+        std::string main_p;
+        std::string draft_p;
+        int ctx_ov = 0;
+        bool en_draft = true;
+        bool kv_q4 = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (last_main_.empty()) return false;
+            main_p = last_main_;
+            draft_p = last_draft_;
+            ctx_ov = last_ctx_override_;
+            en_draft = last_enable_draft_;
+            kv_q4 = last_kv_q4_;
+        }
+        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4);
     }
 
     void unload() {
@@ -200,8 +320,21 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         return kv_q4_;
     }
-    const HardwareProfile& hardware() const { return hw_; }
-    void set_hardware(const HardwareProfile& hw) { hw_ = hw; }
+    bool supports_thinking_toggle() const {
+        return think_capable_.load(std::memory_order_relaxed);
+    }
+    std::string last_error() const {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return last_error_;
+    }
+    HardwareProfile hardware() const {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        return hw_;
+    }
+    void set_hardware(const HardwareProfile& hw) {
+        std::lock_guard<std::mutex> lock(hw_mu_);
+        hw_ = hw;
+    }
     std::string model_name() const {
         std::lock_guard<std::mutex> lock(mu_);
         return model_name_;
@@ -246,7 +379,30 @@ public:
             (cfg.draft_mode == DraftMode::Auto || cfg.draft_mode == DraftMode::Neural);
         const bool allow_auto_gate = (cfg.draft_mode == DraftMode::Auto);
 
-        std::string formatted = format_chat(messages, cfg.raw_mode);
+        std::string formatted;
+        if (cfg.disable_thinking && !cfg.raw_mode && think_capable_.load(std::memory_order_relaxed)) {
+            if (qwen3_soft_switch_.load(std::memory_order_relaxed)) {
+                std::vector<ChatMessage> copy = messages;
+                for (auto it = copy.rbegin(); it != copy.rend(); ++it) {
+                    if (it->role == "user") {
+                        it->content += " /no_think";
+                        break;
+                    }
+                }
+                formatted = format_chat(copy, false);
+            } else {
+                formatted = format_chat(messages, false);
+            }
+            const std::string open_tag = "<think>\n";
+            if (formatted.size() >= open_tag.size() &&
+                formatted.compare(formatted.size() - open_tag.size(), open_tag.size(), open_tag) == 0) {
+                formatted += "\n</think>\n\n";
+            } else {
+                formatted += "<think>\n\n</think>\n\n";
+            }
+        } else {
+            formatted = format_chat(messages, cfg.raw_mode);
+        }
         std::vector<llama_token> tokens(formatted.size() + 64);
         int n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
                                       tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
@@ -571,6 +727,8 @@ private:
         neural_main_ms_ = 0.0;
         neural_hits_total_ = 0;
         auto_neural_paused_ = false;
+        think_capable_.store(false, std::memory_order_relaxed);
+        qwen3_soft_switch_.store(false, std::memory_order_relaxed);
         model_name_.clear();
     }
 
@@ -759,11 +917,20 @@ private:
     }
 
     mutable std::mutex mu_;
+    mutable std::mutex hw_mu_;
     std::atomic<bool> cancel_requested_{false};
+    std::atomic<bool> think_capable_{false};
+    std::atomic<bool> qwen3_soft_switch_{false};
     mutable std::mt19937 rng_{std::random_device{}()};
     mutable std::vector<std::pair<float, llama_token>> sample_cands_;
     mutable std::vector<double> sample_probs_;
     HardwareProfile hw_;
+    std::string last_error_;
+    std::string last_main_;
+    std::string last_draft_;
+    int last_ctx_override_ = 0;
+    bool last_enable_draft_ = true;
+    bool last_kv_q4_ = false;
     std::string model_name_;
     llama_model* model_main_ = nullptr;
     llama_context* ctx_main_ = nullptr;

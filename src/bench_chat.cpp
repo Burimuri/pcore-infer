@@ -22,6 +22,7 @@ struct BenchConfig {
     int ctx = 2048;
     float conf = 0.60f;
     bool strict_exact = false;
+    pcore::ComputeMode mode = pcore::ComputeMode::CPU_ONLY;
 };
 
 struct Run {
@@ -51,7 +52,8 @@ struct SummaryRow {
 
 void print_usage() {
     std::cerr << "Usage: pcore-chat-bench <main.gguf> <draft.gguf> "
-                 "[--tokens N] [--reps R] [--ctx C] [--conf F] [--label NAME] [--strict-exact]\n";
+                 "[--tokens N] [--reps R] [--ctx C] [--conf F] [--mode cpu|hybrid|gpu] "
+                 "[--label NAME] [--strict-exact]\n";
 }
 
 int parse_int_arg(const char* flag, const char* value, int min_val) {
@@ -96,6 +98,11 @@ BenchConfig parse_args(int argc, char** argv) {
             cfg.ctx = parse_int_arg("--ctx", need_val("--ctx"), 512);
         } else if (arg == "--conf") {
             cfg.conf = parse_float_arg("--conf", need_val("--conf"), 0.0f, 1.0f);
+        } else if (arg == "--mode") {
+            const std::string mv = need_val("--mode");
+            if (!pcore::parse_compute_mode(mv, cfg.mode)) {
+                throw std::invalid_argument("Invalid value for --mode: " + mv + " (expected cpu, hybrid, or gpu)");
+            }
         } else if (arg == "--label") {
             cfg.label = need_val("--label");
         } else if (arg == "--strict-exact") {
@@ -166,8 +173,21 @@ int main(int argc, char** argv) try {
         return 2;
     }
 
-    auto hw = pcore::HardwareAuto::detect(true);
+    auto hw = pcore::HardwareAuto::detect(cfg.mode);
     CpuTopology::pin_process_to_p_cores();
+
+    uint64_t vram_free_before = 0;
+    uint64_t vram_total_mb = 0;
+    uint64_t max_vram_used_mb = 0;
+    int reported_ngl_main = 0;
+    int reported_ngl_draft = 0;
+    const bool measure_vram = (hw.compute_mode != pcore::ComputeMode::CPU_ONLY);
+    if (measure_vram) {
+        pcore::HardwareProfile probe = hw;
+        pcore::HardwareAuto::probe_gpu(probe);
+        vram_free_before = probe.gpu_free_mb;
+        vram_total_mb = probe.gpu_total_mb;
+    }
 
     const Chat text_chat{
         {"user", "Explain in concise paragraphs how CPU cache hierarchies (L1, L2, L3) and DDR5 memory bandwidth affect local LLM token generation speed."}
@@ -230,7 +250,8 @@ int main(int argc, char** argv) try {
               << ", ctx=" << cfg.ctx
               << ", tokens=" << cfg.tokens
               << ", reps=" << cfg.reps
-              << ", conf=" << fmt_fixed(cfg.conf, 2) << '\n'
+              << ", conf=" << fmt_fixed(cfg.conf, 2)
+              << ", compute=" << pcore::compute_mode_name(hw.compute_mode) << '\n'
               << "mode,scenario,rep,prompt,cached,new,ttft_ms,decode_tok_s,passes,proposed,hits,accept_pct,greedy_match\n";
 
     for (int mode = 0; mode < kModes; ++mode) {
@@ -238,6 +259,18 @@ int main(int argc, char** argv) try {
         if (!engine.load(cfg.main_path, mode == 2 ? cfg.draft_path : "", hw, cfg.ctx, mode != 0) ||
             (mode == 2 && !engine.has_neural_draft())) {
             throw std::runtime_error("Failed to load main/draft model (check matching tokenizer/vocab)");
+        }
+        if (measure_vram) {
+            pcore::HardwareProfile after = hw;
+            pcore::HardwareAuto::probe_gpu(after);
+            const uint64_t used = (vram_free_before > after.gpu_free_mb) ? (vram_free_before - after.gpu_free_mb) : 0ULL;
+            max_vram_used_mb = (std::max)(max_vram_used_mb, used);
+            vram_total_mb = (std::max)(vram_total_mb, after.gpu_total_mb);
+        }
+        if (mode == 2) {
+            const pcore::HardwareProfile loaded = engine.hardware();
+            reported_ngl_main = loaded.recommended_ngl_main;
+            reported_ngl_draft = loaded.recommended_ngl_draft;
         }
         run_chat(engine, {{"user", "Count to ten."}}, 4, cfg.conf); // warm weights; never reuse prefix
 
@@ -325,6 +358,22 @@ int main(int argc, char** argv) try {
             row.accept_pct = median(std::move(accs));
             row.min_match = min_match;
             row.match_total = reference[sc].size();
+        }
+    }
+
+    std::cout << "VRAM," << pcore::compute_mode_name(hw.compute_mode)
+              << ',' << max_vram_used_mb
+              << ',' << vram_total_mb
+              << ',' << reported_ngl_main
+              << ',' << reported_ngl_draft << '\n';
+    for (int mode = 0; mode < kModes; ++mode) {
+        for (int sc = 0; sc < kScenarios; ++sc) {
+            const auto& row = summary[mode][sc];
+            std::cout << "SUMMARY," << mode_labels[mode]
+                      << ',' << scenario_labels[sc]
+                      << ',' << fmt_fixed(row.ttft_ms, 2)
+                      << ',' << fmt_fixed(row.decode_tps, 2)
+                      << ',' << fmt_fixed(row.accept_pct, 1) << '\n';
         }
     }
 

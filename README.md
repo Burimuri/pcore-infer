@@ -42,21 +42,38 @@ cmake --build build --target pcore-infer pcore-core -j
 | --- | --- |
 | `-m`, `-md` | Main model and optional neural draft model with a matching tokenizer |
 | `-p`, `-n` | CLI prompt and maximum number of new tokens to generate |
-| `-c`, `--port` | Context size and local HTTP server port |
-| `--cpu-only` | Disable GPU offloading |
+| `-c`, `--host`, `--port` | Context size, bind address (default `127.0.0.1`), and local HTTP server port |
+| `--mode` | Compute mode: `hybrid` (default, dynamic VRAM split + P-Cores), `gpu`, or `cpu` |
+| `--cpu-only` | Backward-compatible alias for `--mode cpu` |
+| `--quality` | Speed/quality preset: `fast`, `balanced` (default), or `max` |
 | `--kv-q4` | Use `Q4_0` KV-cache instead of `Q8_0` (halves KV RAM for long contexts) |
 | `--no-draft` | Disable all draft proposals (equivalent to `--draft-mode off`) |
 | `--draft-mode` | Drafting mode: `auto` (default, pauses neural draft if slower), `ngram`, `neural`, or `off` |
 | `--temp`, `--top-p` | Sampling temperature (default `0.0` = lossless greedy + drafting) and nucleus Top-P (default `0.90`) |
 | `--conf` | Minimum confidence threshold for neural draft proposals (default: `0.60`) |
 
-The browser UI includes a **Settings** drawer (System Prompt, Drafting Mode, Max Tokens, Temperature, Top-P), offline **Markdown rendering** with code-block Copy buttons, collapsible `<think>` reasoning blocks, a **Stop** button for mid-generation cancellation, live `tok/s` & draft-hit stats, automatic detection of custom `models/*.gguf` files, and 1-click model deletion.
+#### Compute Modes
 
-`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` supports both SSE streaming (`stream: true`, default, with `pcore_stats`) and non-streaming JSON responses (`stream: false`), plus `max_tokens`, `temperature`, `top_p`, `draft_mode`, and CORS preflight (`OPTIONS`). Example while the server is running (Bash):
+- **`hybrid` (default):** Dynamically queries free VRAM via ggml's backend device API (`VK_EXT_memory_budget` on Vulkan, `cudaMemGetInfo` on CUDA), reserves **1,200 MB** for the OS/driver to avoid spilling into slow shared GPU memory, places the draft model and KV-cache on the GPU first, and calculates `n_gpu_layers` for the main model from the remaining budget. On 4–12 GB GPUs, MoE expert tensors (`blk\..*\.ffn_.*_exps\.weight`) are kept on pinned P-Cores automatically.
+- **`gpu`:** Full offload of main and draft models (`ngl = 999`) with CPU MoE overrides disabled, keeping Flash Attention, `Q8_0`/`Q4_0` KV-cache, and 2-stage speculative drafting active. Prints a clear warning instead of silently failing if free VRAM is smaller than the estimated requirement.
+- **`cpu`:** `ngl_main = 0`, `ngl_draft = 0` on pinned P-Cores with 2-stage drafting.
+- **macOS (Apple Silicon):** Keeps Unified Memory Metal full offload (`ngl = 999`, no `mlock`, `hw.perflevel0.physicalcpu`).
+
+#### Speed / Quality Presets
+
+Switchable mid-chat next to the input box (without reloading the model) and persisted in `localStorage`:
+
+- **`fast`:** Disables `<think>` reasoning (appends `/no_think` on Qwen3 models and closes `<think>` tags on think-capable templates), uses aggressive drafting (`conf = 0.45`), and caps `max_tokens` at `512`.
+- **`balanced` (default):** Normal reasoning and adaptive auto-drafting.
+- **`max` (`Max Quality`):** Full reasoning enabled with conservative drafting (`conf = 0.75`) and a generous `max_tokens` floor (`>= 2048`).
+
+The browser UI includes a header **Compute Mode** segmented switch (`Hybrid (GPU + CPU)` | `GPU Only` | `CPU Only`, disabling GPU modes with a tooltip when no GPU backend is available), a dynamic hardware status badge, the **Fast | Balanced | Max Quality** switch next to the input box, a **Settings** drawer (System Prompt, Drafting Mode, KV-Cache Quant, Max Tokens, Temperature, Top-P), offline **Markdown rendering** with code-block Copy buttons, collapsible `<think>` reasoning blocks, a **Stop** button for mid-generation cancellation, live `tok/s` & draft-hit stats, automatic detection of custom `models/*.gguf` files, and 1-click model deletion.
+
+`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` supports both SSE streaming (`stream: true`, default, with `pcore_stats`) and non-streaming JSON responses (`stream: false`), plus optional `max_tokens`, `temperature`, `top_p`, `draft_mode`, `quality` (`fast|balanced|max`), `compute_mode` (`hybrid|gpu|cpu`), and CORS preflight (`OPTIONS`). Example while the server is running (Bash):
 
 ```bash
 curl -N http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"local","messages":[{"role":"user","content":"Name three planets."}],"stream":true}'
+  -d '{"model":"local","messages":[{"role":"user","content":"Name three planets."}],"quality":"fast","compute_mode":"hybrid","stream":true}'
 ```
 
 Full OpenAI API compatibility is not claimed. The web presets download models from the internet; with a local GGUF file, inference requires no external model service.
@@ -65,11 +82,12 @@ Full OpenAI API compatibility is not claimed. The web presets download models fr
 
 | Component | Responsibility |
 | --- | --- |
-| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp integration, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
+| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp integration, dynamic offload execution, `QualityPreset` & Qwen3 `/no_think`, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
+| [`src/offload_plan.hpp`](src/offload_plan.hpp) | Pure VRAM budget planner (1,200 MB reserve, draft+KV-first allocation, MoE CPU override heuristic, GPU-only warnings) |
 | [`src/zero_draft.hpp`](src/zero_draft.hpp) | Direct prompt-suffix lookup (4-/3-gram verbatim spans) with hash-map N-gram fallback |
-| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Hardware profile, context size, and GPU offload defaults |
-| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (Markdown, `<think>`, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
-| [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2 kernels, transformer, and tiled prompt prefill |
+| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Runtime ggml GPU/VRAM probing, GGUF layout inspection, `ComputeMode` detection, context size, and hardware summary |
+| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (compute & quality switches, Markdown, `<think>`, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
+| [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2/NEON kernels, transformer, and tiled prompt prefill |
 
 CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default) and CUDA (`PCORE_ENABLE_CUDA`, disabled by default), which require the corresponding SDKs and drivers. The tests and benchmarks below cover **Windows x64 CPU only**, not GPU performance or other operating systems.
 
@@ -151,9 +169,23 @@ Run [`scripts/run_benchmarks.ps1`](scripts/run_benchmarks.ps1) on Windows to rep
 
 # Run specific pairs only
 .\scripts\run_benchmarks.ps1 -Pairs qwen2.5-14b,llama3.1-8b -SkipCore
+
+# Compare cpu vs. hybrid vs. gpu using a Vulkan build (requires Vulkan SDK)
+.\scripts\run_benchmarks.ps1 -Vulkan -Pairs qwen2.5-14b,llama3.1-8b -SkipCore
 ```
 
-You can also invoke `pcore-chat-bench` directly with `--tokens N --reps R --ctx C --conf F --label NAME --strict-exact`. `pcore-core-test` verifies the tokenizer and compares serial versus tiled prompt prefill. Building `pcore-core` standalone requires neither llama.cpp nor any downloads: run `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in an x64 Developer PowerShell.
+You can also invoke `pcore-chat-bench` directly with `--tokens N --reps R --ctx C --conf F --mode cpu|hybrid|gpu --label NAME --strict-exact`. `pcore-core-test` verifies the tokenizer and compares serial versus tiled prompt prefill. Building `pcore-core` standalone requires neither llama.cpp nor any downloads: run `cl /O2 /arch:AVX2 /std:c++20 /EHsc /I src src/core/main_core.cpp /Fe:pcore-core.exe` in an x64 Developer PowerShell.
+
+## Docker (Linux x64 CPU)
+
+Build and run the lean multi-stage CPU container image with a `/models` volume for local GGUF files (port `8080`):
+
+```bash
+docker build -t pcore-infer .
+docker run --rm -p 8080:8080 -v "${PWD}/models:/models" pcore-infer
+```
+
+The container runs `pcore-infer --host 0.0.0.0 --port 8080 --mode cpu` and symlinks `/app/models` to `/models`.
 
 ## License and Third-Party Notices
 

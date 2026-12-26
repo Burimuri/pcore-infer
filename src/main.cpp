@@ -10,6 +10,7 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string draft_path;
     std::string prompt;
+    std::string host = "127.0.0.1";
     int port = 8080;
     int max_tokens = 256;
     int ctx_override = 0;
@@ -17,8 +18,9 @@ int main(int argc, char** argv) {
     float temperature = 0.0f;
     float top_p = 0.90f;
     pcore::DraftMode draft_mode = pcore::DraftMode::Auto;
+    pcore::ComputeMode compute_mode = pcore::ComputeMode::HYBRID_AUTO;
+    pcore::QualityPreset quality = pcore::QualityPreset::Balanced;
     bool use_draft = true;
-    bool force_cpu = false;
     bool cli_mode = false;
     bool kv_q4 = false;
 
@@ -29,10 +31,25 @@ int main(int argc, char** argv) {
         else if (arg == "-p" && i + 1 < argc) { prompt = argv[++i]; cli_mode = true; }
         else if (arg == "-n" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (arg == "-c" && i + 1 < argc) ctx_override = std::stoi(argv[++i]);
+        else if (arg == "--host" && i + 1 < argc) host = argv[++i];
         else if (arg == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (arg == "--conf" && i + 1 < argc) conf_threshold = std::stof(argv[++i]);
         else if (arg == "--temp" && i + 1 < argc) temperature = std::stof(argv[++i]);
         else if (arg == "--top-p" && i + 1 < argc) top_p = std::stof(argv[++i]);
+        else if (arg == "--mode" && i + 1 < argc) {
+            const std::string mv = argv[++i];
+            if (!pcore::parse_compute_mode(mv, compute_mode)) {
+                std::cerr << "Error: --mode must be hybrid, gpu or cpu.\n";
+                return 1;
+            }
+        }
+        else if (arg == "--quality" && i + 1 < argc) {
+            const std::string qv = argv[++i];
+            if (!pcore::parse_quality(qv, quality)) {
+                std::cerr << "Error: --quality must be fast, balanced or max.\n";
+                return 1;
+            }
+        }
         else if (arg == "--draft-mode" && i + 1 < argc) {
             std::string dm = argv[++i];
             if (dm == "auto") draft_mode = pcore::DraftMode::Auto;
@@ -42,17 +59,27 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--no-draft") { use_draft = false; draft_mode = pcore::DraftMode::Off; }
         else if (arg == "--kv-q4") kv_q4 = true;
-        else if (arg == "--cpu-only") force_cpu = true;
+        else if (arg == "--cpu-only") compute_mode = pcore::ComputeMode::CPU_ONLY;
         else if (arg == "--cli") cli_mode = true;
     }
 
-    auto hw = pcore::HardwareAuto::detect(force_cpu);
+    auto hw = pcore::HardwareAuto::detect(compute_mode);
     bool pinned = CpuTopology::pin_process_to_p_cores();
 
-    std::cout << "=== pcore-infer v3.3 ===\n";
+    std::cout << "=== pcore-infer v3.4 ===\n";
     std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
               << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB\n";
+    std::cout << "Compute  : " << pcore::compute_mode_label(hw.compute_mode);
+    if (hw.gpu_probed && hw.gpu_available) {
+        std::cout << " | GPU: " << hw.gpu_backend;
+        if (!hw.gpu_name.empty()) std::cout << " " << hw.gpu_name;
+        std::cout << " (" << hw.gpu_free_mb << "/" << hw.gpu_total_mb << " MB free)";
+    }
+    std::cout << "\n";
     std::cout << "Strategy : " << hw.summary << "\n";
+    if (!hw.notice.empty()) {
+        std::cout << "Notice   : " << hw.notice << "\n";
+    }
 
     pcore::InferenceEngine engine;
     engine.set_hardware(hw);
@@ -61,6 +88,10 @@ int main(int argc, char** argv) {
         if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4)) {
             std::cerr << "Error: Failed to load model.\n";
             return 1;
+        }
+        const auto loaded_hw = engine.hardware();
+        if (!loaded_hw.offload_detail.empty()) {
+            std::cout << "Offload  : " << loaded_hw.offload_detail << "\n";
         }
     }
 
@@ -76,12 +107,14 @@ int main(int argc, char** argv) {
         cfg.temperature = temperature;
         cfg.top_p = top_p;
         cfg.draft_mode = draft_mode;
+        pcore::apply_quality(cfg, quality);
         auto stats = engine.generate_chat({{"user", prompt}}, cfg,
             [](const std::string& piece) { std::cout << piece << std::flush; });
         std::cout << "\n\n--- Stats: " << stats.tok_per_sec << " tok/s ("
                   << stats.tokens_generated << " tokens, " << stats.ram_passes
                   << " passes, " << stats.draft_hits << "/" << stats.draft_proposed
-                  << " draft hits"
+                  << " draft hits, quality=" << pcore::quality_name(quality)
+                  << ", mode=" << pcore::compute_mode_name(engine.hardware().compute_mode)
                   << (stats.neural_auto_paused ? ", auto-paused neural draft" : "")
                   << ") ---\n";
         return 0;
@@ -94,6 +127,6 @@ int main(int argc, char** argv) {
     std::string cmd = "open http://localhost:" + std::to_string(port);
     std::system(cmd.c_str());
 #endif
-    pcore::start_web_server(engine, port, conf_threshold);
+    pcore::start_web_server(engine, port, conf_threshold, host);
     return 0;
 }

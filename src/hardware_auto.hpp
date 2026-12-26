@@ -1,11 +1,14 @@
 #pragma once
 #include "cpu_topology.hpp"
 #include "llama.h"
+#include "offload_plan.hpp"
+
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
-#include <fstream>
+#include <cstring>
+#include <filesystem>
 #include <string>
-#include <vector>
 
 #if defined(_WIN32)
     #include <windows.h>
@@ -16,6 +19,51 @@
 #endif
 
 namespace pcore {
+
+enum class ComputeMode {
+    HYBRID_AUTO,
+    GPU_ONLY,
+    CPU_ONLY
+};
+
+inline const char* compute_mode_name(ComputeMode m) {
+    switch (m) {
+        case ComputeMode::HYBRID_AUTO: return "hybrid";
+        case ComputeMode::GPU_ONLY:    return "gpu";
+        case ComputeMode::CPU_ONLY:    return "cpu";
+    }
+    return "hybrid";
+}
+
+inline const char* compute_mode_label(ComputeMode m) {
+    switch (m) {
+        case ComputeMode::HYBRID_AUTO: return "Hybrid (GPU + CPU)";
+        case ComputeMode::GPU_ONLY:    return "GPU Only";
+        case ComputeMode::CPU_ONLY:    return "CPU Only";
+    }
+    return "Hybrid (GPU + CPU)";
+}
+
+inline bool parse_compute_mode(const std::string& raw, ComputeMode& out) {
+    std::string s;
+    s.reserve(raw.size());
+    for (unsigned char c : raw) {
+        s.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (s == "hybrid" || s == "auto") {
+        out = ComputeMode::HYBRID_AUTO;
+        return true;
+    }
+    if (s == "gpu") {
+        out = ComputeMode::GPU_ONLY;
+        return true;
+    }
+    if (s == "cpu") {
+        out = ComputeMode::CPU_ONLY;
+        return true;
+    }
+    return false;
+}
 
 struct HardwareProfile {
     int p_cores = 4;
@@ -28,26 +76,127 @@ struct HardwareProfile {
     int recommended_ngl_main = 0;
     int recommended_ngl_draft = 0;
     int recommended_ctx = 4096;
-    bool use_moe_cpu_override = false; // Nur bei CUDA sinnvoll (vermeidet Vulkan-Regression)
+    bool use_moe_cpu_override = false;
     std::string summary;
+
+    ComputeMode requested_mode = ComputeMode::HYBRID_AUTO;
+    ComputeMode compute_mode = ComputeMode::HYBRID_AUTO;
+    bool gpu_probed = false;
+    bool gpu_available = false;
+    std::string gpu_backend;
+    std::string gpu_name;
+    std::string build_gpu_backend;
+    uint64_t gpu_free_mb = 0;
+    uint64_t gpu_total_mb = 0;
+    std::string offload_detail;
+    std::string warning;
+    std::string notice;
 };
 
 class HardwareAuto {
 public:
-    static HardwareProfile detect(bool force_cpu_only = false) {
+    static std::string normalize_backend_name(const char* raw) {
+        if (!raw) return "";
+        std::string s(raw);
+        if (s == "MTL" || s == "Metal") return "Metal";
+        return s;
+    }
+
+    static bool is_cpu_only_reg(const char* raw) {
+        if (!raw) return true;
+        return std::strcmp(raw, "CPU") == 0
+            || std::strcmp(raw, "BLAS") == 0
+            || std::strcmp(raw, "RPC") == 0;
+    }
+
+    // Queries free/total VRAM via ggml's backend-agnostic device API.
+    // On CUDA this delegates to cudaMemGetInfo; on Vulkan it uses VK_EXT_memory_budget.
+    static void probe_gpu(HardwareProfile& p) {
+        p.gpu_probed = true;
+        p.gpu_available = false;
+        p.gpu_backend.clear();
+        p.gpu_name.clear();
+        p.build_gpu_backend.clear();
+        p.gpu_free_mb = 0;
+        p.gpu_total_mb = 0;
+        p.is_cuda = false;
+
+        const size_t reg_count = ggml_backend_reg_count();
+        for (size_t i = 0; i < reg_count; ++i) {
+            ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+            const char* rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+            if (rname && !is_cpu_only_reg(rname)) {
+                p.build_gpu_backend = normalize_backend_name(rname);
+                break;
+            }
+        }
+
+        const size_t dev_count = ggml_backend_dev_count();
+        auto scan_type = [&](enum ggml_backend_dev_type want) -> bool {
+            uint64_t sum_free = 0;
+            uint64_t sum_total = 0;
+            bool found = false;
+            for (size_t i = 0; i < dev_count; ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                if (!dev || ggml_backend_dev_type(dev) != want) continue;
+                size_t free_b = 0;
+                size_t total_b = 0;
+                ggml_backend_dev_memory(dev, &free_b, &total_b);
+                if (!found) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    const char* rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+                    p.gpu_backend = normalize_backend_name(rname);
+                    const char* desc = ggml_backend_dev_description(dev);
+                    p.gpu_name = desc ? desc : "";
+                    found = true;
+                }
+                sum_free += static_cast<uint64_t>(free_b);
+                sum_total += static_cast<uint64_t>(total_b);
+            }
+            if (found) {
+                constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+                p.gpu_free_mb = sum_free / kMiB;
+                p.gpu_total_mb = sum_total / kMiB;
+                p.gpu_available = true;
+                p.is_cuda = (p.gpu_backend == "CUDA");
+            }
+            return found;
+        };
+
+        if (!scan_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            scan_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+        }
+    }
+
+    static std::string make_summary(const HardwareProfile& p) {
+        if (p.compute_mode == ComputeMode::CPU_ONLY) {
+            return "CPU-Only: " + std::to_string(p.p_cores) + " P-Cores";
+        }
+#if defined(__APPLE__)
+        return "Apple Silicon: Metal GPU (Unified Memory) + " + std::to_string(p.p_cores) + " P-Cores";
+#else
+        const std::string backend = p.gpu_backend.empty() ? "GPU" : p.gpu_backend;
+        if (p.compute_mode == ComputeMode::GPU_ONLY) {
+            return "GPU-Only: " + backend + " GPU";
+        }
+        return "Hybrid: " + backend + " GPU + " + std::to_string(p.p_cores) + " P-Cores";
+#endif
+    }
+
+    static HardwareProfile detect(ComputeMode mode = ComputeMode::HYBRID_AUTO) {
         HardwareProfile p;
 
-        // 1. P-Cores erkennen
+        // 1. Detect P-Cores
         auto cores = CpuTopology::detect();
         int p_cnt = 0;
         for (const auto& c : cores) {
             if (c.is_p_core) p_cnt++;
         }
         p.p_cores = (p_cnt > 0) ? p_cnt : 4;
-        p.total_cores = std::max(p.p_cores, CpuTopology::total_physical_cores());
-        p.draft_threads = std::max(1, std::min(4, p.p_cores));
+        p.total_cores = (std::max)(p.p_cores, CpuTopology::total_physical_cores());
+        p.draft_threads = (std::max)(1, (std::min)(4, p.p_cores));
 
-        // 2. RAM erkennen
+        // 2. Detect RAM
 #if defined(_WIN32)
         MEMORYSTATUSEX mem{};
         mem.dwLength = sizeof(mem);
@@ -70,42 +219,184 @@ public:
         }
 #endif
 
-        // 3. Sicheres Context-Fenster nach freiem RAM wählen
+        // 3. Choose safe context size based on RAM
         if (p.total_ram_mb >= 30000) p.recommended_ctx = 8192;
         else if (p.total_ram_mb >= 15000) p.recommended_ctx = 4096;
         else p.recommended_ctx = 2048;
 
-        // 4. GPU-Offload-Strategie wählen
-        if (!force_cpu_only && llama_supports_gpu_offload()) {
-            p.has_gpu_backend = true;
-#if defined(GGML_USE_CUDA)
-            p.is_cuda = true;
-            p.recommended_ngl_draft = 999;   // Mini-Draft komplett in den VRAM (~1-2 ms!)
-            p.recommended_ngl_main = 999;    // Attention + KV-Cache auf GPU
-            p.use_moe_cpu_override = true;   // MoE-Experten auf P-Cores/DDR5 (CUDA-Optimal)
-            p.summary = "Hybrid CUDA + P-Cores (Draft/Attention on GPU, MoE Experts on CPU)";
-#elif defined(__APPLE__)
-            p.is_cuda = false;
-            p.recommended_ngl_draft = 999;
-            p.recommended_ngl_main = 999;    // Unified Memory: full offload onto Metal GPU
-            p.use_moe_cpu_override = false;  // No CPU split needed with Unified Memory
-            p.summary = "Apple Silicon Unified Memory (Full Metal GPU + Draft)";
-#else
-            // Vulkan (AMD / Intel iGPU / dGPU): Draft in VRAM, konservativer Layer-Split
-            p.is_cuda = false;
-            p.recommended_ngl_draft = 999;
-            p.recommended_ngl_main = 16;     // Beschleunigt Prefill & Attention ohne VRAM-Überlauf
-            p.use_moe_cpu_override = false;  // Vermeidet bekannte Vulkan exps=CPU Regression
-            p.summary = "Hybrid Vulkan + P-Cores (Draft & Prefill on GPU/iGPU, Rest on CPU)";
-#endif
-        } else {
-            p.has_gpu_backend = false;
-            p.recommended_ngl_main = 0;
-            p.recommended_ngl_draft = 0;
-            p.summary = "CPU-Only Full-Stack (P-Core Pinning + Q8_0 KV-Cache + 2-Stage Draft)";
+        // 4. Compute mode & GPU backend detection
+        // Do NOT probe the backend registry in CPU_ONLY mode so headless CI smoke tests
+        // never initialize Vulkan/CUDA drivers.
+        ComputeMode effective = mode;
+        if (mode != ComputeMode::CPU_ONLY) {
+            probe_gpu(p);
+            if (!p.gpu_available) {
+                effective = ComputeMode::CPU_ONLY;
+                p.notice = "No GPU backend available (CPU-only build or no GPU detected) - falling back to CPU-only.";
+            }
         }
 
+        p.requested_mode = mode;
+        p.compute_mode = effective;
+        p.has_gpu_backend = (effective != ComputeMode::CPU_ONLY);
+        p.use_moe_cpu_override = false;
+
+        if (effective == ComputeMode::CPU_ONLY) {
+            p.recommended_ngl_main = 0;
+            p.recommended_ngl_draft = 0;
+        } else {
+            // Provisional values; final hybrid split is computed by plan_offload() at load time.
+            // On Apple Silicon unified memory, full Metal offload (ngl = 999) is always preferred.
+            p.recommended_ngl_main = 999;
+            p.recommended_ngl_draft = 999;
+        }
+
+        p.summary = make_summary(p);
         return p;
+    }
+
+    static HardwareProfile detect(bool force_cpu_only) {
+        return detect(force_cpu_only ? ComputeMode::CPU_ONLY : ComputeMode::HYBRID_AUTO);
+    }
+
+    static uint32_t read_gguf_u32(const struct gguf_context* ctx, const std::string& key, uint32_t fallback) {
+        const int64_t id = gguf_find_key(ctx, key.c_str());
+        if (id < 0) return fallback;
+        switch (gguf_get_kv_type(ctx, id)) {
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(ctx, id);
+            case GGUF_TYPE_INT32: {
+                const int32_t v = gguf_get_val_i32(ctx, id);
+                return (v > 0) ? static_cast<uint32_t>(v) : fallback;
+            }
+            case GGUF_TYPE_UINT64: return static_cast<uint32_t>(gguf_get_val_u64(ctx, id));
+            default:               return fallback;
+        }
+    }
+
+    static GgufLayout inspect_gguf(const std::string& path) {
+        GgufLayout l;
+        if (path.empty()) return l;
+
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(path, ec);
+        if (!ec) {
+            l.file_bytes = static_cast<uint64_t>(sz);
+        }
+
+        struct gguf_init_params params = { true, nullptr };
+        struct gguf_context* ctx = gguf_init_from_file(path.c_str(), params);
+        if (!ctx) return l;
+
+        std::string arch;
+        const int64_t arch_id = gguf_find_key(ctx, "general.architecture");
+        if (arch_id >= 0 && gguf_get_kv_type(ctx, arch_id) == GGUF_TYPE_STRING) {
+            const char* a = gguf_get_val_str(ctx, arch_id);
+            if (a) arch = a;
+        }
+
+        if (!arch.empty()) {
+            const std::string pfx = arch + ".";
+            const uint32_t n_layer = read_gguf_u32(ctx, pfx + "block_count", 0);
+            const uint32_t n_embd = read_gguf_u32(ctx, pfx + "embedding_length", 0);
+            const uint32_t n_head = read_gguf_u32(ctx, pfx + "attention.head_count", 0);
+            const uint32_t n_head_kv = read_gguf_u32(ctx, pfx + "attention.head_count_kv", n_head);
+            const uint32_t default_hd = (n_head > 0) ? (n_embd / n_head) : 0;
+            const uint32_t hd_k = read_gguf_u32(ctx, pfx + "attention.key_length", default_hd);
+            const uint32_t hd_v = read_gguf_u32(ctx, pfx + "attention.value_length", hd_k);
+            const uint32_t expert_count = read_gguf_u32(ctx, pfx + "expert_count", 0);
+
+            l.n_layer = static_cast<int>(n_layer);
+            l.n_head_kv = n_head_kv;
+            l.head_dim_k = hd_k;
+            l.head_dim_v = hd_v;
+            l.is_moe = (expert_count > 0);
+        }
+
+        const int64_t n_tensors = gguf_get_n_tensors(ctx);
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char* name_c = gguf_get_tensor_name(ctx, i);
+            const uint64_t tsize = static_cast<uint64_t>(gguf_get_tensor_size(ctx, i));
+            if (name_c && std::strncmp(name_c, "blk.", 4) == 0) {
+                l.layer_bytes += tsize;
+                const std::string tname(name_c);
+                if (tname.find(".ffn_") != std::string::npos &&
+                    tname.find("_exps.weight") != std::string::npos) {
+                    l.expert_bytes += tsize;
+                }
+            } else {
+                l.other_bytes += tsize;
+            }
+        }
+
+        gguf_free(ctx);
+        l.ok = (l.n_layer > 0) || (l.layer_bytes + l.other_bytes > 0);
+        return l;
+    }
+
+    static void plan_offload(HardwareProfile& hw,
+                             const std::string& main_path,
+                             const std::string& draft_path,
+                             int n_ctx,
+                             bool kv_q4) {
+        hw.warning.clear();
+        hw.offload_detail.clear();
+
+        if (hw.compute_mode == ComputeMode::CPU_ONLY) {
+            hw.recommended_ngl_main = 0;
+            hw.recommended_ngl_draft = 0;
+            hw.use_moe_cpu_override = false;
+            hw.offload_detail = "All layers on " + std::to_string(hw.p_cores)
+                              + " pinned P-Cores (2-stage drafting on CPU)";
+            hw.summary = make_summary(hw);
+            return;
+        }
+
+#if defined(__APPLE__)
+        // Unified Memory on Apple Silicon: full Metal GPU offload without CPU split.
+        hw.recommended_ngl_main = 999;
+        hw.recommended_ngl_draft = 999;
+        hw.use_moe_cpu_override = false;
+        hw.offload_detail = "Unified Memory: full Metal offload";
+        hw.summary = make_summary(hw);
+        return;
+#else
+        // Refresh free VRAM after any previous model was unloaded.
+        probe_gpu(hw);
+        if (!hw.gpu_available) {
+            hw.compute_mode = ComputeMode::CPU_ONLY;
+            hw.has_gpu_backend = false;
+            hw.recommended_ngl_main = 0;
+            hw.recommended_ngl_draft = 0;
+            hw.use_moe_cpu_override = false;
+            hw.notice = "No GPU backend available (CPU-only build or no GPU detected) - falling back to CPU-only.";
+            hw.offload_detail = "All layers on " + std::to_string(hw.p_cores)
+                              + " pinned P-Cores (2-stage drafting on CPU)";
+            hw.summary = make_summary(hw);
+            return;
+        }
+
+        const GgufLayout main_layout = inspect_gguf(main_path);
+        GgufLayout draft_layout;
+        const GgufLayout* draft_ptr = nullptr;
+        if (!draft_path.empty()) {
+            draft_layout = inspect_gguf(draft_path);
+            draft_ptr = &draft_layout;
+        }
+
+        OffloadPlan plan;
+        if (hw.compute_mode == ComputeMode::GPU_ONLY) {
+            plan = plan_gpu_only(hw.gpu_free_mb, main_layout, draft_ptr, n_ctx, kv_q4);
+        } else {
+            plan = plan_hybrid(hw.gpu_free_mb, hw.gpu_total_mb, main_layout, draft_ptr, n_ctx, kv_q4);
+        }
+
+        hw.recommended_ngl_main = plan.ngl_main;
+        hw.recommended_ngl_draft = plan.ngl_draft;
+        hw.use_moe_cpu_override = plan.moe_cpu_override;
+        hw.offload_detail = plan.detail;
+        hw.warning = plan.warning;
+        hw.summary = make_summary(hw);
+#endif
     }
 };
 

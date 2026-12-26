@@ -833,6 +833,11 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
   button.send:hover{background:#2ea043}
   button.send.stop{background:#da3633}
   button.send.stop:hover{background:#f85149}
+  .seg{display:inline-flex;border:1px solid #30363d;border-radius:8px;overflow:hidden;background:#0d1117}
+  .seg button{background:transparent;border:none;color:#c9d1d9;padding:6px 10px;font-size:12px;cursor:pointer;white-space:nowrap}
+  .seg button.on{background:#1f6feb;color:#fff}
+  .seg button:disabled{opacity:.4;cursor:not-allowed}
+  form .seg{align-self:center;flex-shrink:0}
 </style>
 </head>
 )HTML";
@@ -840,12 +845,17 @@ static const char* kChatHtmlHead = R"HTML(<!DOCTYPE html>
 static const char* kChatHtmlBody = R"HTML(<body>
 <header>
   <div class="hdr-left">
-    <strong>&#9889; pcore-infer v3.3</strong>
+    <strong>&#9889; pcore-infer v3.4</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-dim" id="active-model">No model loaded</span>
     <span class="badge-info" id="draft-badge" style="display:none"></span>
   </div>
   <div class="hdr-right">
+    <div class="seg" id="mode-seg" title="Compute mode">
+      <button type="button" data-v="hybrid" onclick="setMode('hybrid')">Hybrid (GPU + CPU)</button>
+      <button type="button" data-v="gpu" onclick="setMode('gpu')">GPU Only</button>
+      <button type="button" data-v="cpu" onclick="setMode('cpu')">CPU Only</button>
+    </div>
     <button class="btn-sec" onclick="newChat()">+ New Chat</button>
     <button class="btn-sec" onclick="toggleSettings()">Settings</button>
     <button class="btn-sec" onclick="toggleSetup()">Models</button>
@@ -913,7 +923,7 @@ static const char* kChatHtmlBody = R"HTML(<body>
   <div id="presets"></div>
 </div>
 <div id="chat"></div>
-<form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><button class="send" id="send-btn" type="submit">Send</button></form>
+<form id="f"><input id="inp" placeholder="Type a message..." autocomplete="off"/><div class="seg" id="q-seg" title="Speed / Quality"><button type="button" data-v="fast" onclick="setQuality('fast')">Fast</button><button type="button" data-v="balanced" onclick="setQuality('balanced')">Balanced</button><button type="button" data-v="max" onclick="setQuality('max')">Max Quality</button></div><button class="send" id="send-btn" type="submit">Send</button></form>
 )HTML";
 
 static const char* kChatHtmlScript1 = R"HTML(<script>
@@ -1130,7 +1140,7 @@ function updateProgress(dl){
 
 async function refreshInfo(){
   const d = await fetch('/api/info').then(r => r.json());
-  document.getElementById('hw').textContent = d.summary + ' | ' + d.p_cores + ' P-Cores | ' + (d.ram_mb/1024).toFixed(0) + ' GB RAM';
+  applyHw(d);
   document.getElementById('active-model').textContent = d.loaded ? ('Active: ' + (d.active_model || 'Local model')) : 'No model loaded';
   const db = document.getElementById('draft-badge');
   if(d.loaded){
@@ -1161,14 +1171,14 @@ async function newChat(){ history = []; chat.innerHTML = ''; await fetch('/api/r
 async function loadPreset(id){
   if(isBusy) return;
   const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
-  const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id) + kv, {method:'POST'}).then(x => x.json());
+  const r = await fetch('/api/load_preset?id=' + encodeURIComponent(id) + kv + modeParam(), {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
   if(r.ok) refreshInfo();
 }
 async function loadLocal(file){
   if(isBusy) return;
   const kv = (getSettings().kv === 'q4') ? '&kv_q4=1' : '';
-  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file) + kv, {method:'POST'}).then(x => x.json());
+  const r = await fetch('/api/load_local?file=' + encodeURIComponent(file) + kv + modeParam(), {method:'POST'}).then(x => x.json());
   document.getElementById('dl-status').textContent = r.message || '';
   if(r.ok) refreshInfo();
 }
@@ -1228,7 +1238,8 @@ document.getElementById('f').onsubmit = async (e) => {
       signal: abortCtrl.signal,
       body: JSON.stringify({
         model:'local', stream:true, messages:reqMsgs,
-        max_tokens:cfg.max, temperature:cfg.temp, top_p:cfg.topp, draft_mode:cfg.draft
+        max_tokens:cfg.max, temperature:cfg.temp, top_p:cfg.topp, draft_mode:cfg.draft,
+        quality:curQuality, compute_mode:curMode
       })
     });
     if(!res.ok){
@@ -1275,17 +1286,102 @@ document.getElementById('f').onsubmit = async (e) => {
   }
   refreshInfo();
 };
+</script>)HTML";
+
+static const char* kChatHtmlScript3 = R"HTML(<script>
+const MODE_KEY = 'pcore_compute_mode';
+const Q_KEY = 'pcore_quality';
+let curMode = localStorage.getItem(MODE_KEY) || 'hybrid';
+let curQuality = localStorage.getItem(Q_KEY) || 'balanced';
+if(!['hybrid','gpu','cpu'].includes(curMode)) curMode = 'hybrid';
+if(!['fast','balanced','max'].includes(curQuality)) curQuality = 'balanced';
+let modeSynced = false;
+
+function modeParam(){ return '&mode=' + encodeURIComponent(curMode); }
+function paintSeg(id, val){
+  const el = document.getElementById(id);
+  if(!el) return;
+  for(const b of el.querySelectorAll('button')){
+    b.classList.toggle('on', b.dataset.v === val);
+  }
+}
+function setQuality(q){
+  curQuality = q;
+  localStorage.setItem(Q_KEY, q);
+  paintSeg('q-seg', q);
+}
+async function setMode(m){
+  if(isBusy || isGenerating || m === curMode) return;
+  const r = await fetch('/api/set_mode?mode=' + encodeURIComponent(m), {method:'POST'}).then(x => x.json()).catch(() => ({ok:false, message:'Failed to change compute mode.'}));
+  if(r.ok){
+    curMode = m;
+    localStorage.setItem(MODE_KEY, m);
+    paintSeg('mode-seg', m);
+  }
+  const st = document.getElementById('dl-status');
+  if(st && r.message) st.textContent = r.message;
+  refreshInfo();
+}
+function applyHw(d){
+  const seg = document.getElementById('mode-seg');
+  if(seg){
+    const tip = !d.build_gpu_backend
+      ? 'This build is CPU-only (no GPU backend compiled in).'
+      : ('No GPU detected by the ' + d.build_gpu_backend + ' backend.');
+    for(const b of seg.querySelectorAll('button')){
+      if(b.dataset.v === 'cpu'){
+        b.disabled = false;
+        b.title = 'Run all layers on pinned P-Cores';
+      } else {
+        b.disabled = !d.gpu_available;
+        b.title = d.gpu_available ? (b.dataset.v === 'hybrid' ? 'Dynamic VRAM offload + P-Cores' : 'Full GPU offload') : tip;
+      }
+    }
+  }
+  const srvMode = d.requested_mode || d.compute_mode || 'cpu';
+  if(!modeSynced){
+    modeSynced = true;
+    const want = (!d.gpu_available && curMode !== 'cpu') ? 'cpu' : curMode;
+    if(d.loaded){
+      curMode = srvMode;
+      localStorage.setItem(MODE_KEY, curMode);
+    } else if(want !== srvMode){
+      fetch('/api/set_mode?mode=' + encodeURIComponent(want), {method:'POST'}).then(x => x.json()).then(r => {
+        if(r.ok){
+          curMode = want;
+          localStorage.setItem(MODE_KEY, curMode);
+          paintSeg('mode-seg', curMode);
+        }
+      }).catch(() => {});
+    } else {
+      curMode = want;
+      localStorage.setItem(MODE_KEY, curMode);
+    }
+  } else if(!(d.download && d.download.busy)){
+    curMode = srvMode;
+  }
+  paintSeg('mode-seg', curMode);
+  const hwEl = document.getElementById('hw');
+  hwEl.textContent = d.summary + ' | ' + (d.ram_mb / 1024).toFixed(0) + ' GB RAM';
+  let tip = d.offload_detail || '';
+  if(d.warning) tip = tip ? (tip + '\n' + d.warning) : d.warning;
+  hwEl.title = tip;
+  hwEl.style.background = d.warning ? '#9e6a03' : '';
+}
+paintSeg('q-seg', curQuality);
+paintSeg('mode-seg', curMode);
 loadSettings();
 refreshInfo();
 </script></body></html>)HTML";
 
 inline std::string build_chat_html() {
     std::string html;
-    html.reserve(32768);
+    html.reserve(40960);
     html += kChatHtmlHead;
     html += kChatHtmlBody;
     html += kChatHtmlScript1;
     html += kChatHtmlScript2;
+    html += kChatHtmlScript3;
     return html;
 }
 
@@ -1295,7 +1391,15 @@ inline std::string fmt_num(double v, int prec) {
     return os.str();
 }
 
-inline void start_web_server(InferenceEngine& engine, int port, float conf_threshold) {
+inline void start_web_server(InferenceEngine& engine, int port, float conf_threshold, const std::string& host = "127.0.0.1") {
+    {
+        auto hw = engine.hardware();
+        if (!hw.gpu_probed) {
+            HardwareAuto::probe_gpu(hw);
+            engine.set_hardware(hw);
+        }
+    }
+
     httplib::Server svr;
     DownloadState dl;
     std::thread worker;
@@ -1315,7 +1419,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     svr.Get("/api/info", [&](const httplib::Request&, httplib::Response& res) {
-        const auto& hw = engine.hardware();
+        const HardwareProfile hw = engine.hardware();
         std::ostringstream os;
         {
             std::lock_guard<std::mutex> lock(dl.mu);
@@ -1328,13 +1432,27 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 : 0.0;
             if (dl.phase == "loading" || dl.phase == "ready") pct = 100.0;
 
-            os << "{\"version\":\"3.3\""
+            os << "{\"version\":\"3.4\""
                << ",\"p_cores\":" << hw.p_cores
                << ",\"ram_mb\":" << hw.total_ram_mb
                << ",\"loaded\":" << (engine.is_loaded() ? "true" : "false")
                << ",\"kv_q4\":" << (engine.is_kv_q4() ? "true" : "false")
                << ",\"has_neural_draft\":" << (engine.has_neural_draft() ? "true" : "false")
                << ",\"neural_auto_paused\":" << (engine.neural_auto_paused() ? "true" : "false")
+               << ",\"supports_thinking_toggle\":" << (engine.supports_thinking_toggle() ? "true" : "false")
+               << ",\"compute_mode\":\"" << compute_mode_name(hw.compute_mode) << "\""
+               << ",\"requested_mode\":\"" << compute_mode_name(hw.requested_mode) << "\""
+               << ",\"gpu_available\":" << (hw.gpu_available ? "true" : "false")
+               << ",\"gpu_backend\":\"" << json_escape(hw.gpu_backend) << "\""
+               << ",\"gpu_name\":\"" << json_escape(hw.gpu_name) << "\""
+               << ",\"gpu_free_mb\":" << hw.gpu_free_mb
+               << ",\"gpu_total_mb\":" << hw.gpu_total_mb
+               << ",\"build_gpu_backend\":\"" << json_escape(hw.build_gpu_backend) << "\""
+               << ",\"ngl_main\":" << hw.recommended_ngl_main
+               << ",\"ngl_draft\":" << hw.recommended_ngl_draft
+               << ",\"moe_cpu_override\":" << (hw.use_moe_cpu_override ? "true" : "false")
+               << ",\"offload_detail\":\"" << json_escape(hw.offload_detail) << "\""
+               << ",\"warning\":\"" << json_escape(hw.warning) << "\""
                << ",\"active_model\":\"" << json_escape(dl.active_model) << "\""
                << ",\"status\":\"" << json_escape(dl.status) << "\""
                << ",\"summary\":\"" << json_escape(hw.summary) << "\""
@@ -1405,6 +1523,65 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         res.set_content("{\"ok\":true}", "application/json");
     });
 
+    svr.Post("/api/set_mode", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string mode_str = req.get_param_value("mode");
+        ComputeMode m = ComputeMode::HYBRID_AUTO;
+        if (!parse_compute_mode(mode_str, m)) {
+            res.status = 400;
+            res.set_content("{\"ok\":false,\"message\":\"mode must be hybrid, gpu or cpu\"}", "application/json");
+            return;
+        }
+
+        std::lock_guard<std::mutex> wlock(worker_mu);
+        {
+            std::lock_guard<std::mutex> lock(dl.mu);
+            if (dl.busy) {
+                res.status = 409;
+                res.set_content("{\"ok\":false,\"message\":\"A download or model load is already in progress.\"}", "application/json");
+                return;
+            }
+        }
+
+        auto nhw = HardwareAuto::detect(m);
+        if (m != ComputeMode::CPU_ONLY && !nhw.gpu_available) {
+            res.set_content("{\"ok\":false,\"message\":\"No GPU available (CPU-only build or no GPU detected).\"}", "application/json");
+            return;
+        }
+
+        if (!engine.is_loaded()) {
+            engine.set_hardware(nhw);
+            const std::string msg = std::string("Compute mode set to ") + compute_mode_label(m) + " (applies on next model load).";
+            res.set_content("{\"ok\":true,\"reloaded\":false,\"message\":\"" + json_escape(msg) + "\"}", "application/json");
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(dl.mu);
+            dl.busy = true;
+            dl.phase = "loading";
+            dl.speed_mbps = 0.0;
+            dl.message = std::string("Switching to ") + compute_mode_label(m) + " - reloading model...";
+            dl.status = dl.message;
+        }
+        if (worker.joinable()) worker.join();
+        worker = std::thread([&engine, &dl, nhw, m]() {
+            const bool ok = engine.reload(nhw);
+            std::lock_guard<std::mutex> lock(dl.mu);
+            dl.busy = false;
+            if (ok) {
+                dl.phase = "ready";
+                dl.message = std::string("Active mode: ") + compute_mode_label(m);
+                dl.status = "Active: " + dl.active_model;
+            } else {
+                dl.phase = "error";
+                const std::string err = engine.last_error();
+                dl.message = err.empty() ? "Failed to reload model in requested mode." : err;
+                dl.status = dl.message;
+            }
+        });
+        res.set_content("{\"ok\":true,\"started\":true,\"message\":\"Reloading model in new compute mode...\"}", "application/json");
+    });
+
     svr.Post("/api/load_preset", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string id = req.get_param_value("id");
         const ModelPreset* selected = nullptr;
@@ -1442,6 +1619,11 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         }
 
         if (worker.joinable()) worker.join();
+        const std::string mode_param = req.get_param_value("mode");
+        ComputeMode req_mode = ComputeMode::HYBRID_AUTO;
+        if (!mode_param.empty() && parse_compute_mode(mode_param, req_mode)) {
+            engine.set_hardware(HardwareAuto::detect(req_mode));
+        }
         const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
         const ModelPreset preset = *selected;
         worker = std::thread([&engine, &dl, preset, kv_q4]() {
@@ -1490,7 +1672,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "error";
-                dl.message = "Failed to load model into RAM (check available memory).";
+                const std::string err = engine.last_error();
+                dl.message = err.empty() ? "Failed to load model into RAM (check available memory)." : err;
                 dl.status = dl.message;
             }
         });
@@ -1536,6 +1719,11 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         }
 
         if (worker.joinable()) worker.join();
+        const std::string mode_param = req.get_param_value("mode");
+        ComputeMode req_mode = ComputeMode::HYBRID_AUTO;
+        if (!mode_param.empty() && parse_compute_mode(mode_param, req_mode)) {
+            engine.set_hardware(HardwareAuto::detect(req_mode));
+        }
         worker = std::thread([&engine, &dl, full_path, file, kv_q4]() {
             if (engine.load(full_path, "", engine.hardware(), 0, true, kv_q4)) {
                 std::lock_guard<std::mutex> lock(dl.mu);
@@ -1548,7 +1736,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "error";
-                dl.message = "Failed to load local model into RAM.";
+                const std::string err = engine.last_error();
+                dl.message = err.empty() ? "Failed to load local model into RAM." : err;
                 dl.status = dl.message;
             }
         });
@@ -1684,6 +1873,43 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         else if (dm == "off") cfg.draft_mode = DraftMode::Off;
         else cfg.draft_mode = DraftMode::Auto;
 
+        QualityPreset quality = QualityPreset::Balanced;
+        const std::string qstr = extract_json_string(req.body, "quality", "balanced");
+        parse_quality(qstr, quality);
+        apply_quality(cfg, quality);
+
+        const std::string cm_str = extract_json_string(req.body, "compute_mode", "");
+        ComputeMode req_cm = ComputeMode::HYBRID_AUTO;
+        if (!cm_str.empty() && parse_compute_mode(cm_str, req_cm)) {
+            const HardwareProfile cur_hw = engine.hardware();
+            if (req_cm != cur_hw.requested_mode) {
+                const auto nhw = HardwareAuto::detect(req_cm);
+                // Skip reload when effective mode is unchanged (e.g. hybrid vs cpu on a CPU-only host).
+                if (nhw.compute_mode != cur_hw.compute_mode &&
+                    (req_cm == ComputeMode::CPU_ONLY || nhw.gpu_available)) {
+                    std::lock_guard<std::mutex> wlock(worker_mu);
+                    {
+                        std::lock_guard<std::mutex> lock(dl.mu);
+                        if (dl.busy) {
+                            res.status = 409;
+                            res.set_content("{\"error\":\"A download or model load is already in progress.\"}", "application/json");
+                            return;
+                        }
+                    }
+                    if (!engine.reload(nhw)) {
+                        const std::string err = engine.last_error();
+                        res.status = 500;
+                        res.set_content("{\"error\":\"" + json_escape(err.empty() ? "Failed to switch compute mode." : err) + "\"}", "application/json");
+                        return;
+                    }
+                    std::lock_guard<std::mutex> lock(dl.mu);
+                    dl.status = "Active: " + dl.active_model;
+                }
+            }
+        }
+        const std::string active_q = quality_name(quality);
+        const std::string active_cm = compute_mode_name(engine.hardware().compute_mode);
+
         if (!stream) {
             std::string full_text;
             auto stats = engine.generate_chat(messages, cfg, [&](const std::string& piece) {
@@ -1702,13 +1928,15 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                << ",\"draft_hits\":" << stats.draft_hits
                << ",\"draft_proposed\":" << stats.draft_proposed
                << ",\"auto_paused\":" << (stats.neural_auto_paused ? "true" : "false")
-               << ",\"cancelled\":" << (stats.cancelled ? "true" : "false") << "}}";
+               << ",\"cancelled\":" << (stats.cancelled ? "true" : "false")
+               << ",\"quality\":\"" << active_q << "\""
+               << ",\"compute_mode\":\"" << active_cm << "\"}}";
             res.set_content(os.str(), "application/json");
             return;
         }
 
         res.set_chunked_content_provider("text/event-stream",
-            [&engine, messages, cfg](size_t, httplib::DataSink& sink) {
+            [&engine, messages, cfg, active_q, active_cm](size_t, httplib::DataSink& sink) {
                 auto stats = engine.generate_chat(messages, cfg, [&](const std::string& piece) {
                     if (!sink.is_writable()) {
                         engine.request_cancel();
@@ -1730,6 +1958,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                        << ",\"draft_proposed\":" << stats.draft_proposed
                        << ",\"auto_paused\":" << (stats.neural_auto_paused ? "true" : "false")
                        << ",\"cancelled\":" << (stats.cancelled ? "true" : "false")
+                       << ",\"quality\":\"" << active_q << "\""
+                       << ",\"compute_mode\":\"" << active_cm << "\""
                        << "}}\n\n";
                     const std::string s = st.str();
                     sink.write(s.data(), s.size());
@@ -1742,11 +1972,14 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v3.3 ready!\n";
+    std::cout << "  pcore-infer v3.4 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
+    if (host != "127.0.0.1") {
+        std::cout << "  Listening  : " << host << ":" << port << "\n";
+    }
     std::cout << "===========================================================\n";
-    svr.listen("127.0.0.1", port);
+    svr.listen(host.c_str(), port);
 
     std::lock_guard<std::mutex> wlock(worker_mu);
     if (worker.joinable()) worker.join();

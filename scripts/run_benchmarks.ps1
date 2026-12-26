@@ -10,7 +10,10 @@ param(
     [int]$Reps = 3,
     [int]$Ctx = 2048,
     [double]$Conf = 0.60,
-    [string]$OutFile = "benchmark-results.md"
+    [string]$OutFile = "benchmark-results.md",
+    [switch]$Vulkan,
+    [string]$VulkanBuildDir = "build-vulkan",
+    [string[]]$Modes = @("cpu", "hybrid", "gpu")
 )
 
 Set-StrictMode -Version Latest
@@ -27,6 +30,16 @@ foreach ($p in $Pairs) {
 }
 if ($Include70B -and -not $EffectivePairs.Contains("llama3.3-70b")) {
     $EffectivePairs.Add("llama3.3-70b")
+}
+
+$EffectiveModes = New-Object System.Collections.Generic.List[string]
+foreach ($m in $Modes) {
+    foreach ($part in ($m -split ",")) {
+        $trimmed = $part.Trim().ToLowerInvariant()
+        if ($trimmed.Length -gt 0 -and -not $EffectiveModes.Contains($trimmed)) {
+            $EffectiveModes.Add($trimmed)
+        }
+    }
 }
 
 $Catalog = @{
@@ -80,19 +93,22 @@ foreach ($pair in $EffectivePairs) {
 }
 
 function Find-Binary {
-    param([string]$Name)
+    param(
+        [string]$Name,
+        [string]$Dir = $BuildDir
+    )
     $candidates = @(
-        (Join-Path $BuildDir "Release\$Name.exe"),
-        (Join-Path $BuildDir "$Name.exe"),
-        (Join-Path $BuildDir "Release\$Name"),
-        (Join-Path $BuildDir "$Name")
+        (Join-Path $Dir "Release\$Name.exe"),
+        (Join-Path $Dir "$Name.exe"),
+        (Join-Path $Dir "Release\$Name"),
+        (Join-Path $Dir "$Name")
     )
     foreach ($c in $candidates) {
         if (Test-Path $c) {
             return (Resolve-Path $c).Path
         }
     }
-    throw "Binary '$Name' not found under '$BuildDir'. Run without -SkipBuild first."
+    throw "Binary '$Name' not found under '$Dir'. Run without -SkipBuild first."
 }
 
 function Download-IfMissing {
@@ -197,16 +213,38 @@ function Save-Report {
 }
 
 if (-not $SkipBuild) {
-    Write-Host "Configuring CMake CPU Release build in '$BuildDir'..."
-    & cmake -S . -B $BuildDir -DCMAKE_BUILD_TYPE=Release -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF
-    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed (exit $LASTEXITCODE)" }
+    if ($Vulkan) {
+        if (-not $env:VULKAN_SDK -or $env:VULKAN_SDK.Trim().Length -eq 0) {
+            throw "Vulkan SDK not found (set VULKAN_SDK / install LunarG SDK)."
+        }
+        Write-Host "Configuring CMake Vulkan Release build in '$VulkanBuildDir'..."
+        & cmake -S . -B $VulkanBuildDir -DCMAKE_BUILD_TYPE=Release -DPCORE_ENABLE_VULKAN=ON -DPCORE_ENABLE_CUDA=OFF
+        if ($LASTEXITCODE -ne 0) { throw "CMake Vulkan configure failed (exit $LASTEXITCODE)" }
 
-    Write-Host "Building pcore-chat-bench, pcore-core-test, and pcore-core..."
-    & cmake --build $BuildDir --config Release --target pcore-chat-bench pcore-core-test pcore-core
-    if ($LASTEXITCODE -ne 0) { throw "CMake build failed (exit $LASTEXITCODE)" }
+        Write-Host "Building Vulkan pcore-chat-bench and pcore-infer..."
+        & cmake --build $VulkanBuildDir --config Release --target pcore-chat-bench pcore-infer
+        if ($LASTEXITCODE -ne 0) { throw "CMake Vulkan build failed (exit $LASTEXITCODE)" }
+    }
+
+    if (-not $Vulkan -or -not $SkipCore) {
+        Write-Host "Configuring CMake CPU Release build in '$BuildDir'..."
+        & cmake -S . -B $BuildDir -DCMAKE_BUILD_TYPE=Release -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=OFF
+        if ($LASTEXITCODE -ne 0) { throw "CMake configure failed (exit $LASTEXITCODE)" }
+
+        Write-Host "Building pcore-chat-bench, pcore-core-test, and pcore-core..."
+        & cmake --build $BuildDir --config Release --target pcore-chat-bench pcore-core-test pcore-core
+        if ($LASTEXITCODE -ne 0) { throw "CMake build failed (exit $LASTEXITCODE)" }
+    }
 }
 
-$BenchExe = Find-Binary "pcore-chat-bench"
+$BenchExe = $null
+if (-not $Vulkan) {
+    $BenchExe = Find-Binary "pcore-chat-bench"
+}
+$VkBenchExe = $null
+if ($Vulkan) {
+    $VkBenchExe = Find-Binary "pcore-chat-bench" -Dir $VulkanBuildDir
+}
 $CoreTestExe = $null
 $CoreExe = $null
 if (-not $SkipCore) {
@@ -223,6 +261,11 @@ $totalRamGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysical
 $gitSha = "unknown"
 try { $gitSha = (& git rev-parse --short HEAD 2>$null).Trim() } catch {}
 
+$settingsStr = "--tokens $Tokens --reps $Reps --ctx $Ctx --conf $Conf"
+if ($Vulkan) {
+    $settingsStr += " -Vulkan modes: $($EffectiveModes -join ',')"
+}
+
 Add-ReportLine "# pcore-infer Benchmark Results"
 Add-ReportLine ""
 Add-ReportLine "- **Date (UTC):** $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))"
@@ -230,7 +273,7 @@ Add-ReportLine "- **Commit:** ``$gitSha``"
 Add-ReportLine "- **CPU:** $($cpuInfo.Name.Trim()) ($($cpuInfo.NumberOfCores) cores / $($cpuInfo.NumberOfLogicalProcessors) logical processors)"
 Add-ReportLine "- **RAM:** $totalRamGB GB"
 Add-ReportLine "- **OS:** $($osInfo.Caption) ($($osInfo.Version))"
-Add-ReportLine "- **Settings:** ``--tokens $Tokens --reps $Reps --ctx $Ctx --conf $Conf``"
+Add-ReportLine "- **Settings:** ``$settingsStr``"
 Add-ReportLine ""
 
 Write-Host ""
@@ -242,6 +285,9 @@ Write-Host ""
 Add-ReportLine "## pcore-infer (llama.cpp, Q4_K_M)"
 Add-ReportLine ""
 
+$InvCulture = [System.Globalization.CultureInfo]::InvariantCulture
+$confStr = $Conf.ToString("0.00", $InvCulture)
+
 foreach ($pairKey in $EffectivePairs) {
     $entry = $Catalog[$pairKey]
     $mainPath = Join-Path $ModelsDir $entry.MainFile
@@ -251,7 +297,113 @@ foreach ($pairKey in $EffectivePairs) {
     Download-IfMissing -Url $entry.MainUrl -DestPath $mainPath
     Download-IfMissing -Url $entry.DraftUrl -DestPath $draftPath
 
-    $confStr = $Conf.ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($Vulkan) {
+        $modeResults = @{}
+        $scenarios = @("text", "code", "follow")
+        foreach ($m in $EffectiveModes) {
+            Write-Host "--- Mode: $m ---"
+            $labelStr = "$($entry.Label) [$m]"
+            $benchArgs = @($mainPath, $draftPath, "--tokens", "$Tokens", "--reps", "$Reps", "--ctx", "$Ctx", "--conf", $confStr, "--mode", $m, "--label", $labelStr)
+            $res = Invoke-NativeCapture -Exe $VkBenchExe -Arguments $benchArgs -StreamStdout
+
+            $summaryMap = @{}
+            $vramInfo = $null
+            if ($res.ExitCode -eq 0) {
+                foreach ($line in $res.Stdout) {
+                    if ($line.StartsWith("VRAM,")) {
+                        $parts = $line -split ","
+                        if ($parts.Count -ge 6) {
+                            $vramInfo = @{
+                                UsedMB   = [double]::Parse($parts[2], $InvCulture)
+                                TotalMB  = [double]::Parse($parts[3], $InvCulture)
+                                NglMain  = $parts[4]
+                                NglDraft = $parts[5]
+                            }
+                        }
+                    } elseif ($line.StartsWith("SUMMARY,")) {
+                        $parts = $line -split ","
+                        if ($parts.Count -ge 6 -and $parts[1] -eq "ngram+neural") {
+                            $scName = $parts[2]
+                            $summaryMap[$scName] = @{
+                                TtftMs = [double]::Parse($parts[3], $InvCulture)
+                                Tps    = [double]::Parse($parts[4], $InvCulture)
+                                Accept = [double]::Parse($parts[5], $InvCulture)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Write-Host "WARNING: Mode '$m' failed (exit $($res.ExitCode)). Continuing..."
+            }
+
+            $modeResults[$m] = @{
+                ExitCode = $res.ExitCode
+                Stdout   = $res.Stdout
+                Stderr   = $res.Stderr
+                Summary  = $summaryMap
+                Vram     = $vramInfo
+            }
+        }
+
+        Add-ReportLine "### $($entry.Label) - Compute Modes (Vulkan)"
+        Add-ReportLine ""
+        Add-ReportLine "Comparison uses the ``ngram+neural`` 2-stage speculative drafting configuration."
+        Add-ReportLine ""
+        Add-ReportLine "| Scenario | Compute Mode | GPU Layers (main/draft) | TTFT (ms) | Decode (tok/s) | Speedup vs CPU | VRAM Used (MB) |"
+        Add-ReportLine "| --- | --- | --- | ---: | ---: | ---: | ---: |"
+
+        $cpuRes = $null
+        if ($modeResults.ContainsKey("cpu") -and $modeResults["cpu"].ExitCode -eq 0) {
+            $cpuRes = $modeResults["cpu"]
+        }
+
+        foreach ($sc in $scenarios) {
+            $cpuTps = 0.0
+            if ($null -ne $cpuRes -and $cpuRes.Summary.ContainsKey($sc)) {
+                $cpuTps = $cpuRes.Summary[$sc].Tps
+            }
+            foreach ($m in $EffectiveModes) {
+                $mr = $modeResults[$m]
+                if ($mr.ExitCode -ne 0 -or -not $mr.Summary.ContainsKey($sc)) {
+                    $statusTxt = if ($mr.ExitCode -ne 0) { "FAILED" } else { "-" }
+                    Add-ReportLine "| $sc | $m | - | $statusTxt | $statusTxt | - | - |"
+                    continue
+                }
+                $row = $mr.Summary[$sc]
+                $layersStr = "-"
+                $vramStr = "-"
+                if ($m -ne "cpu" -and $null -ne $mr.Vram) {
+                    $layersStr = "$($mr.Vram.NglMain)/$($mr.Vram.NglDraft)"
+                    $vramStr = $mr.Vram.UsedMB.ToString("0", $InvCulture)
+                }
+                $speedupStr = "-"
+                if ($cpuTps -gt 0.0) {
+                    $speedupStr = ($row.Tps / $cpuTps).ToString("0.00", $InvCulture) + "x"
+                }
+                $ttftStr = $row.TtftMs.ToString("0.1", $InvCulture)
+                $tpsStr = $row.Tps.ToString("0.1", $InvCulture)
+                Add-ReportLine "| $sc | $m | $layersStr | $ttftStr | $tpsStr | $speedupStr | $vramStr |"
+            }
+        }
+        Add-ReportLine ""
+
+        foreach ($m in $EffectiveModes) {
+            $mr = $modeResults[$m]
+            Add-ReportLine "<details><summary>Raw output ($pairKey / $m)</summary>"
+            Add-ReportLine ""
+            Add-ReportLine '```text'
+            foreach ($line in $mr.Stdout) { Add-ReportLine $line }
+            foreach ($line in $mr.Stderr) {
+                if ($line.Length -gt 0) { Add-ReportLine $line }
+            }
+            Add-ReportLine '```'
+            Add-ReportLine "</details>"
+            Add-ReportLine ""
+        }
+        Save-Report
+        continue
+    }
+
     $benchArgs = @($mainPath, $draftPath, "--tokens", "$Tokens", "--reps", "$Reps", "--ctx", "$Ctx", "--conf", $confStr, "--label", $entry.Label)
     $res = Invoke-NativeCapture -Exe $BenchExe -Arguments $benchArgs -StreamStdout
     $exitCode = $res.ExitCode

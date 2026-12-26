@@ -1,0 +1,164 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+
+namespace pcore {
+
+constexpr uint64_t kVramReserveMb = 1200;
+constexpr uint64_t kComputeMainMb = 512;
+constexpr uint64_t kComputeDraftMb = 128;
+
+struct GgufLayout {
+    bool ok = false;
+    bool is_moe = false;
+    int n_layer = 0;
+    uint32_t n_head_kv = 0;
+    uint32_t head_dim_k = 0;
+    uint32_t head_dim_v = 0;
+    uint64_t file_bytes = 0;
+    uint64_t layer_bytes = 0;   // sum of blk.* tensors
+    uint64_t expert_bytes = 0;  // sum of blk.*.ffn_*_exps.weight tensors
+    uint64_t other_bytes = 0;   // sum of non-blk.* tensors
+};
+
+struct OffloadPlan {
+    int ngl_main = 0;
+    int ngl_draft = 0;
+    bool moe_cpu_override = false;
+    uint64_t kv_main_mb = 0;
+    uint64_t kv_draft_mb = 0;
+    uint64_t main_gpu_mb = 0;
+    uint64_t need_full_mb = 0;
+    std::string detail;
+    std::string warning;
+};
+
+inline uint64_t bytes_to_mib_ceil(uint64_t bytes) {
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    return (bytes == 0) ? 0ULL : ((bytes + kMiB - 1ULL) / kMiB);
+}
+
+inline uint64_t estimate_kv_mb(const GgufLayout& l, int n_ctx, bool kv_q4) {
+    if (!l.ok || l.n_layer <= 0 || n_ctx <= 0 || l.n_head_kv == 0) {
+        return 0;
+    }
+    const double bpe = kv_q4 ? (18.0 / 32.0) : (34.0 / 32.0);
+    const double elems = static_cast<double>(l.n_layer)
+                       * static_cast<double>(n_ctx)
+                       * static_cast<double>(l.n_head_kv)
+                       * static_cast<double>(l.head_dim_k + l.head_dim_v);
+    const double mib = (elems * bpe) / (1024.0 * 1024.0);
+    return (mib <= 0.0) ? 0ULL : static_cast<uint64_t>(mib + 0.999);
+}
+
+inline OffloadPlan plan_hybrid(uint64_t free_mb,
+                               uint64_t total_mb,
+                               const GgufLayout& main,
+                               const GgufLayout* draft,
+                               int n_ctx,
+                               bool kv_q4) {
+    OffloadPlan plan;
+    plan.kv_main_mb = estimate_kv_mb(main, n_ctx, kv_q4);
+    uint64_t budget = (free_mb > kVramReserveMb) ? (free_mb - kVramReserveMb) : 0ULL;
+
+    bool draft_on_gpu = false;
+    if (draft && draft->ok) {
+        plan.kv_draft_mb = estimate_kv_mb(*draft, n_ctx, kv_q4);
+        const uint64_t draft_need = bytes_to_mib_ceil(draft->file_bytes) + plan.kv_draft_mb + kComputeDraftMb;
+        if (draft_need <= budget) {
+            plan.ngl_draft = 999;
+            budget -= draft_need;
+            draft_on_gpu = true;
+        } else {
+            plan.ngl_draft = 0;
+        }
+    }
+
+    const uint64_t main_overhead = plan.kv_main_mb + kComputeMainMb;
+    budget -= (std::min)(budget, main_overhead);
+
+    if (!main.ok || main.n_layer <= 0) {
+        plan.ngl_main = 0;
+        plan.detail = "Hybrid plan: unknown GGUF layout, keeping main model on CPU ("
+                    + std::to_string(free_mb) + " MB free, "
+                    + std::to_string(kVramReserveMb) + " MB reserve)";
+        return plan;
+    }
+
+    plan.moe_cpu_override = main.is_moe && total_mb >= 3584ULL && total_mb <= 12800ULL;
+
+    const uint64_t active_layer_bytes =
+        (plan.moe_cpu_override && main.layer_bytes > main.expert_bytes)
+            ? (main.layer_bytes - main.expert_bytes)
+            : main.layer_bytes;
+    const uint64_t per_layer_mb = (std::max)(
+        uint64_t{1},
+        bytes_to_mib_ceil(active_layer_bytes / static_cast<uint64_t>(main.n_layer)));
+    const uint64_t other_mb = bytes_to_mib_ceil(main.other_bytes);
+
+    const uint64_t fit = budget / per_layer_mb;
+    if (fit >= static_cast<uint64_t>(main.n_layer)) {
+        const uint64_t used_layers_mb = per_layer_mb * static_cast<uint64_t>(main.n_layer);
+        const uint64_t rem = (budget > used_layers_mb) ? (budget - used_layers_mb) : 0ULL;
+        if (rem >= other_mb) {
+            plan.ngl_main = 999;
+            plan.main_gpu_mb = used_layers_mb + other_mb;
+        } else {
+            plan.ngl_main = main.n_layer;
+            plan.main_gpu_mb = used_layers_mb;
+        }
+    } else {
+        plan.ngl_main = static_cast<int>(fit);
+        plan.main_gpu_mb = per_layer_mb * static_cast<uint64_t>(plan.ngl_main);
+    }
+
+    std::string layers_str = (plan.ngl_main >= 999)
+        ? ("all " + std::to_string(main.n_layer) + "/" + std::to_string(main.n_layer))
+        : (std::to_string(plan.ngl_main) + "/" + std::to_string(main.n_layer));
+
+    plan.detail = "Hybrid plan: main " + layers_str + " layers on GPU";
+    if (draft && draft->ok) {
+        plan.detail += draft_on_gpu ? ", draft on GPU" : ", draft on CPU";
+    }
+    if (plan.moe_cpu_override) {
+        plan.detail += ", MoE experts on CPU";
+    }
+    plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
+                 + std::to_string(kVramReserveMb) + " MB VRAM reserve, "
+                 + std::to_string(free_mb) + " MB free";
+    return plan;
+}
+
+inline OffloadPlan plan_gpu_only(uint64_t free_mb,
+                                 const GgufLayout& main,
+                                 const GgufLayout* draft,
+                                 int n_ctx,
+                                 bool kv_q4) {
+    OffloadPlan plan;
+    plan.ngl_main = 999;
+    plan.ngl_draft = 999;
+    plan.moe_cpu_override = false;
+    plan.kv_main_mb = estimate_kv_mb(main, n_ctx, kv_q4);
+
+    uint64_t need = bytes_to_mib_ceil(main.file_bytes) + plan.kv_main_mb + kComputeMainMb;
+    if (draft && draft->ok) {
+        plan.kv_draft_mb = estimate_kv_mb(*draft, n_ctx, kv_q4);
+        need += bytes_to_mib_ceil(draft->file_bytes) + plan.kv_draft_mb + kComputeDraftMb;
+    }
+    plan.need_full_mb = need;
+    plan.main_gpu_mb = bytes_to_mib_ceil(main.file_bytes);
+
+    plan.detail = "GPU-Only plan: full offload (ngl=999), est. " + std::to_string(need)
+                + " MB needed, " + std::to_string(free_mb) + " MB free";
+    if (need > free_mb) {
+        plan.warning = "WARNING: GPU-only mode needs ~" + std::to_string(need)
+                     + " MB VRAM but only " + std::to_string(free_mb)
+                     + " MB is free. The driver may spill into slow shared memory or the load may fail. "
+                       "Use --mode hybrid (or the Hybrid button) for automatic GPU+CPU splitting.";
+    }
+    return plan;
+}
+
+} // namespace pcore

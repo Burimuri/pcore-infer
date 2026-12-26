@@ -1,0 +1,15 @@
+.git
+.github
+build*
+out
+cmake-build-*
+models
+*.gguf
+*.part
+benchmark-results.md
+*.zip
+*.tar.gz
+*.exe
+.vs
+.vscode
+.idea

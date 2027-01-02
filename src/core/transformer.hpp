@@ -102,9 +102,10 @@ public:
         x_.resize(lanes * cfg_.dim);
         xb_.resize(lanes * cfg_.dim);
         q_.resize(lanes * cfg_.dim);
+        ktmp_.resize(lanes * kv_dim);
+        vtmp_.resize(lanes * kv_dim);
         att_.resize(static_cast<size_t>(cfg_.n_heads) * cfg_.max_seq_len);
         hb_.resize(lanes * cfg_.hidden_dim);
-        hb2_.resize(lanes * cfg_.hidden_dim);
         logits_.resize(cfg_.vocab_size);
 
         k_cache_.resize(static_cast<size_t>(cfg_.n_layers) * cfg_.max_seq_len * kv_dim);
@@ -161,7 +162,7 @@ private:
                t->dims[0] == static_cast<uint64_t>(size);
     }
 
-    void attention(const float* q, float* out, const float* kc, const float* vc, int pos) {
+    void attention(const float* q, float* out, const uint16_t* kc, const uint16_t* vc, int pos) {
         const int hd = cfg_.head_dim, kv_dim = cfg_.n_kv_heads * hd;
         const int kv_mul = cfg_.n_heads / cfg_.n_kv_heads;
         pool_->parallel_for(cfg_.n_heads, [&](int start, int end) {
@@ -171,17 +172,15 @@ private:
                 const int offset = (h / kv_mul) * hd;
                 float* scores = att_.data() + static_cast<size_t>(h) * cfg_.max_seq_len;
                 for (int t = 0; t <= pos; ++t) {
-                    const float* kh = kc + static_cast<size_t>(t) * kv_dim + offset;
-                    float score = 0.0f;
-                    for (int i = 0; i < hd; ++i) score += qh[i] * kh[i];
-                    scores[t] = score * scale;
+                    const uint16_t* kh = kc + static_cast<size_t>(t) * kv_dim + offset;
+                    scores[t] = dot_f32_f16(qh, kh, hd) * scale;
                 }
                 softmax(scores, pos + 1);
                 float* oh = out + h * hd;
                 std::fill(oh, oh + hd, 0.0f);
                 for (int t = 0; t <= pos; ++t) {
-                    const float* vh = vc + static_cast<size_t>(t) * kv_dim + offset;
-                    for (int i = 0; i < hd; ++i) oh[i] += scores[t] * vh[i];
+                    const uint16_t* vh = vc + static_cast<size_t>(t) * kv_dim + offset;
+                    axpy_f32_f16(oh, scores[t], vh, hd);
                 }
             }
         });
@@ -202,32 +201,30 @@ private:
             const auto& lw = layers_[l];
             normalize(lw.attn_norm);
             const size_t off = static_cast<size_t>(l) * cfg_.max_seq_len * kv_dim;
-            float* kc = k_cache_.data() + off;
-            float* vc = v_cache_.data() + off;
+            uint16_t* kc = k_cache_.data() + off;
+            uint16_t* vc = v_cache_.data() + off;
             const size_t start = static_cast<size_t>(pos) * kv_dim;
-            project(*pool_, q_.data(), lw.wq, xb_.data(), dim, dim, count);
-            project(*pool_, kc + start, lw.wk, xb_.data(), kv_dim, dim, count);
-            project(*pool_, vc + start, lw.wv, xb_.data(), kv_dim, dim, count);
+            project_qkv(*pool_, q_.data(), ktmp_.data(), vtmp_.data(),
+                        lw.wq, lw.wk, lw.wv, xb_.data(), dim, kv_dim, dim, count);
             for (int t = 0; t < count; ++t) {
                 float* q = q_.data() + t * dim;
-                float* k = kc + start + t * kv_dim;
+                float* k = ktmp_.data() + t * kv_dim;
+                float* v = vtmp_.data() + t * kv_dim;
                 if (lw.bq) add_bias(q, lw.bq, dim);
                 if (lw.bk) add_bias(k, lw.bk, kv_dim);
-                if (lw.bv) add_bias(vc + start + t * kv_dim, lw.bv, kv_dim);
+                if (lw.bv) add_bias(v, lw.bv, kv_dim);
                 apply_rope(q, cfg_.n_heads, cfg_.head_dim, pos + t, rope_cache_);
                 apply_rope(k, cfg_.n_kv_heads, cfg_.head_dim, pos + t, rope_cache_);
+                vec_fp32_to_fp16(kc + start + static_cast<size_t>(t) * kv_dim, k, kv_dim);
+                vec_fp32_to_fp16(vc + start + static_cast<size_t>(t) * kv_dim, v, kv_dim);
                 attention(q, xb_.data() + t * dim, kc, vc, pos + t);
             }
             project(*pool_, q_.data(), lw.wo, xb_.data(), dim, dim, count);
             for (int i = 0; i < count * dim; ++i) x_[i] += q_[i];
 
             normalize(lw.ffn_norm);
-            project(*pool_, hb_.data(), lw.w_gate, xb_.data(), hidden, dim, count);
-            project(*pool_, hb2_.data(), lw.w_up, xb_.data(), hidden, dim, count);
-            for (int i = 0; i < count * hidden; ++i) {
-                float val = hb_[i];
-                hb_[i] = (val / (1.0f + std::exp(-val))) * hb2_[i];
-            }
+            project_gate_up_silu(*pool_, hb_.data(), lw.w_gate, lw.w_up,
+                                 xb_.data(), hidden, dim, count);
             project(*pool_, xb_.data(), lw.w_down, hb_.data(), dim, hidden, count);
             for (int i = 0; i < count * dim; ++i) x_[i] += xb_[i];
         }
@@ -272,8 +269,8 @@ private:
     RopeCache rope_cache_;
     std::unique_ptr<ThreadPool> pool_;
 
-    std::vector<float> x_, xb_, q_, att_, hb_, hb2_, logits_;
-    std::vector<float> k_cache_, v_cache_;
+    std::vector<float> x_, xb_, q_, ktmp_, vtmp_, att_, hb_, logits_;
+    std::vector<uint16_t> k_cache_, v_cache_;
 };
 
 } // namespace pcore::core

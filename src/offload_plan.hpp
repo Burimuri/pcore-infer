@@ -41,9 +41,11 @@ struct OffloadPlan {
     int moe_cpu_start_layer = 0;
     bool skip_neural_draft = false;
     bool shared_kv_aligned = false;
+    bool auto_kv_q4 = false;
     uint64_t kv_main_mb = 0;
     uint64_t kv_draft_mb = 0;
     uint64_t main_gpu_mb = 0;
+    uint64_t cpu_resident_mb = 0;
     uint64_t need_full_mb = 0;
     std::string detail;
     std::string warning;
@@ -104,11 +106,12 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
                                const GgufLayout* draft,
                                int n_ctx,
                                bool kv_q4,
-                               bool allow_auto_skip_draft = true) {
+                               bool allow_auto_skip_draft = true,
+                               uint64_t vram_reserve_mb = kVramReserveMb) {
     (void)total_mb;
     OffloadPlan plan;
     plan.kv_main_mb = estimate_kv_mb(main, n_ctx, kv_q4);
-    uint64_t budget = (free_mb > kVramReserveMb) ? (free_mb - kVramReserveMb) : 0ULL;
+    uint64_t budget = (free_mb > vram_reserve_mb) ? (free_mb - vram_reserve_mb) : 0ULL;
 
     const uint64_t main_file_mb = bytes_to_mib_ceil(main.file_bytes);
     const uint64_t main_overhead = plan.kv_main_mb + kComputeMainMb;
@@ -130,13 +133,14 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         plan.ngl_draft = 0;
         plan.skip_neural_draft = has_draft;
         plan.main_gpu_mb = main_file_mb;
+        plan.cpu_resident_mb = 0;
         plan.detail = "Hybrid plan: main all " + std::to_string(main.n_layer) + "/"
                     + std::to_string(main.n_layer) + " layers on GPU";
         if (plan.skip_neural_draft) {
             plan.detail += ", N-gram drafting (skipping neural draft for small full-GPU model)";
         }
         plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
-                     + std::to_string(kVramReserveMb) + " MB VRAM reserve, "
+                     + std::to_string(vram_reserve_mb) + " MB VRAM reserve, "
                      + std::to_string(free_mb) + " MB free";
         return plan;
     }
@@ -146,6 +150,7 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
     if (main.ok && main.n_layer > 0 && main_full_need <= budget) {
         plan.ngl_main = 999;
         plan.main_gpu_mb = main_file_mb;
+        plan.cpu_resident_mb = 0;
         bool draft_on_gpu = false;
         if (has_draft) {
             if (main_full_need + draft_need <= budget) {
@@ -163,7 +168,7 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
                          : (plan.skip_neural_draft ? ", N-gram drafting (keeping 100% of main on GPU)" : ", draft on CPU");
         }
         plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
-                     + std::to_string(kVramReserveMb) + " MB VRAM reserve, "
+                     + std::to_string(vram_reserve_mb) + " MB VRAM reserve, "
                      + std::to_string(free_mb) + " MB free";
         return plan;
     }
@@ -173,9 +178,10 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
             plan.ngl_draft = 999;
         }
         plan.ngl_main = 0;
+        plan.cpu_resident_mb = main_file_mb;
         plan.detail = "Hybrid plan: unknown GGUF layout, keeping main model on CPU ("
                     + std::to_string(free_mb) + " MB free, "
-                    + std::to_string(kVramReserveMb) + " MB reserve)";
+                    + std::to_string(vram_reserve_mb) + " MB reserve)";
         return plan;
     }
 
@@ -253,6 +259,8 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         }
     }
 
+    plan.cpu_resident_mb = (main_file_mb > plan.main_gpu_mb) ? (main_file_mb - plan.main_gpu_mb) : 0ULL;
+
     std::string layers_str = (plan.ngl_main >= 999)
         ? ("all " + std::to_string(main.n_layer) + "/" + std::to_string(main.n_layer))
         : (std::to_string(plan.ngl_main) + "/" + std::to_string(main.n_layer));
@@ -274,8 +282,36 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         plan.detail += ", shared-KV aligned";
     }
     plan.detail += ", KV " + std::to_string(plan.kv_main_mb) + " MB, "
-                 + std::to_string(kVramReserveMb) + " MB VRAM reserve, "
+                 + std::to_string(vram_reserve_mb) + " MB VRAM reserve, "
                  + std::to_string(free_mb) + " MB free";
+    return plan;
+}
+
+inline OffloadPlan plan_hybrid_smart(uint64_t free_mb,
+                                     uint64_t total_mb,
+                                     const GgufLayout& main,
+                                     const GgufLayout* draft,
+                                     int n_ctx,
+                                     bool kv_q4_forced,
+                                     bool allow_auto_kv_q4,
+                                     bool allow_auto_skip_draft = true,
+                                     uint64_t vram_reserve_mb = kVramReserveMb) {
+    OffloadPlan plan = plan_hybrid(free_mb, total_mb, main, draft, n_ctx, kv_q4_forced,
+                                   allow_auto_skip_draft, vram_reserve_mb);
+    if (!kv_q4_forced && allow_auto_kv_q4 && main.ok && main.n_layer > 0 &&
+        (plan.ngl_main < 999 || plan.moe_cpu_override)) {
+        OffloadPlan q4 = plan_hybrid(free_mb, total_mb, main, draft, n_ctx, true,
+                                     allow_auto_skip_draft, vram_reserve_mb);
+        const bool q4_full = (q4.ngl_main >= 999 && !q4.moe_cpu_override);
+        const bool q4_more_layers = (q4.ngl_main > plan.ngl_main + 1);
+        const bool q4_more_experts = (q4.moe_cpu_override && plan.moe_cpu_override &&
+                                      q4.moe_cpu_start_layer > plan.moe_cpu_start_layer + 1);
+        if (q4_full || q4_more_layers || q4_more_experts) {
+            q4.auto_kv_q4 = true;
+            q4.detail += ", auto KV Q4_0";
+            return q4;
+        }
+    }
     return plan;
 }
 

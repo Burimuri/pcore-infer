@@ -66,18 +66,28 @@ int main(int argc, char** argv) {
     }
 
     auto hw = pcore::HardwareAuto::detect(compute_mode);
-    bool pinned = CpuTopology::pin_process_to_p_cores();
+#if defined(__APPLE__)
+    const bool pinned = CpuTopology::pin_process_to_p_cores();
+    const char* pin_label = pinned ? "ACTIVE (QoS)" : "Auto";
+#else
+    const char* pin_label = "Per-Pool (P decode / P+E prefill)";
+#endif
 
-    std::cout << "=== pcore-infer v4.0.0 ===\n";
-    std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
-              << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB";
+    std::cout << "=== pcore-infer v4.1.0 ===\n";
+    std::cout << "Hardware : " << hw.p_cores << " P-Cores";
+    if (hw.e_cores > 0) std::cout << " + " << hw.e_cores << " E-Cores";
+    std::cout << " (Pinning: " << pin_label << ")";
+    if (!hw.cpu_simd.empty()) std::cout << " | ISA: " << hw.cpu_simd;
+    std::cout << " | RAM: " << (hw.avail_ram_mb / 1024) << "/" << (hw.total_ram_mb / 1024) << " GB free";
     if (hw.numa_nodes > 1) {
         std::cout << " | NUMA: " << hw.numa_nodes << " nodes";
     }
     std::cout << "\n";
     std::cout << "Compute  : " << pcore::compute_mode_label(hw.compute_mode);
     if (hw.gpu_probed && hw.gpu_available) {
-        std::cout << " | GPU: " << hw.gpu_backend;
+        std::cout << " | GPU: ";
+        if (hw.gpu_count > 1) std::cout << hw.gpu_count << "x ";
+        std::cout << hw.gpu_backend;
         if (!hw.gpu_name.empty()) std::cout << " " << hw.gpu_name;
         std::cout << " (" << hw.gpu_free_mb << "/" << hw.gpu_total_mb << " MB free)";
     }
@@ -92,7 +102,9 @@ int main(int argc, char** argv) {
 
     if (!model_path.empty()) {
         const bool allow_auto_skip = (draft_mode != pcore::DraftMode::Neural);
-        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4, allow_auto_skip, mmproj_path)) {
+        const bool allow_auto_kv_q4 = !kv_q4;
+        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4,
+                         allow_auto_skip, mmproj_path, allow_auto_kv_q4)) {
             std::cerr << "Error: Failed to load model.\n";
             return 1;
         }
@@ -100,6 +112,11 @@ int main(int argc, char** argv) {
         if (!loaded_hw.offload_detail.empty()) {
             std::cout << "Offload  : " << loaded_hw.offload_detail << "\n";
         }
+        std::cout << "Tuning   : batch=" << loaded_hw.active_n_batch << "/" << loaded_hw.active_n_ubatch
+                  << ", swa_compact=" << (loaded_hw.swa_compact ? "ON" : "OFF")
+                  << ", cpu_repack=" << (loaded_hw.cpu_repack_active ? "ON" : "OFF")
+                  << ", kv=" << (engine.is_kv_q4() ? (loaded_hw.auto_kv_q4 ? "Q4_0(auto)" : "Q4_0") : "Q8_0")
+                  << "\n";
         if (engine.has_vision()) {
             std::cout << "Vision   : ACTIVE (" << engine.mmproj_name() << ")\n";
         }

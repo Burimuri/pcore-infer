@@ -532,6 +532,36 @@ inline int parse_ctx_param(const std::string& raw) {
     return std::clamp(static_cast<int>(v), 512, 131072);
 }
 
+inline void parse_kv_mode(const std::string& kv_mode_raw,
+                          const std::string& kv_q4_raw,
+                          bool has_kv_q4,
+                          bool& kv_q4_out,
+                          bool& allow_auto_kv_q4_out) {
+    const std::string m = to_lower_copy(kv_mode_raw);
+    if (m == "q4") {
+        kv_q4_out = true;
+        allow_auto_kv_q4_out = false;
+        return;
+    }
+    if (m == "q8") {
+        kv_q4_out = false;
+        allow_auto_kv_q4_out = false;
+        return;
+    }
+    if (m == "auto") {
+        kv_q4_out = false;
+        allow_auto_kv_q4_out = true;
+        return;
+    }
+    if (has_kv_q4) {
+        kv_q4_out = (kv_q4_raw == "1" || to_lower_copy(kv_q4_raw) == "true");
+        allow_auto_kv_q4_out = false;
+        return;
+    }
+    kv_q4_out = false;
+    allow_auto_kv_q4_out = true;
+}
+
 inline bool base64_decode(const std::string& input, std::vector<uint8_t>& out, size_t max_bytes) {
     static const int8_t kTable[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -1036,10 +1066,20 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     svr.Get("/api/info", [&](const httplib::Request&, httplib::Response& res) {
         const HardwareProfile hw = engine.hardware();
         nlohmann::json j;
-        j["version"] = "4.0.0";
+        j["version"] = "4.1.0";
         j["p_cores"] = hw.p_cores;
+        j["e_cores"] = hw.e_cores;
+        j["total_cores"] = hw.total_cores;
         j["numa_nodes"] = hw.numa_nodes;
         j["ram_mb"] = hw.total_ram_mb;
+        j["avail_ram_mb"] = hw.avail_ram_mb;
+        j["gpu_count"] = hw.gpu_count;
+        j["cpu_simd"] = hw.cpu_simd;
+        j["cpu_repack"] = hw.cpu_repack_active;
+        j["swa_compact"] = hw.swa_compact;
+        j["auto_kv_q4"] = hw.auto_kv_q4;
+        j["n_batch"] = hw.active_n_batch;
+        j["n_ubatch"] = hw.active_n_ubatch;
         j["loaded"] = engine.is_loaded();
         j["n_ctx"] = engine.n_ctx();
         j["kv_q4"] = engine.is_kv_q4();
@@ -1305,7 +1345,10 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
 
     svr.Post("/api/apply_load_settings", [&](const httplib::Request& req, httplib::Response& res) {
         const int ctx_ov = parse_ctx_param(req.get_param_value("ctx"));
-        const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
+        bool kv_q4 = false;
+        bool allow_auto_kv = true;
+        parse_kv_mode(req.get_param_value("kv_mode"), req.get_param_value("kv_q4"),
+                      req.has_param("kv_q4"), kv_q4, allow_auto_kv);
         if (!engine.is_loaded()) {
             res.set_content(nlohmann::json({{"ok", true}, {"reloaded", false}, {"message", "Settings saved for next model load."}}).dump(),
                             "application/json");
@@ -1327,13 +1370,16 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         }
         if (worker.joinable()) worker.join();
         const HardwareProfile hw = make_mode_hw(engine.hardware().requested_mode);
-        worker = std::thread([&engine, &dl, hw, ctx_ov, kv_q4]() {
-            const bool ok = engine.reload_with_options(hw, ctx_ov, kv_q4, "");
+        worker = std::thread([&engine, &dl, hw, ctx_ov, kv_q4, allow_auto_kv]() {
+            const bool ok = engine.reload_with_options(hw, ctx_ov, kv_q4, "", allow_auto_kv);
             std::lock_guard<std::mutex> lock(dl.mu);
             dl.busy = false;
             if (ok) {
+                const bool active_q4 = engine.is_kv_q4();
+                const bool auto_q4 = engine.hardware().auto_kv_q4;
+                const char* kv_lbl = active_q4 ? (auto_q4 ? ", KV Q4 (auto)" : ", KV Q4") : ", KV Q8";
                 dl.phase = "ready";
-                dl.message = "Model reloaded (ctx=" + std::to_string(engine.n_ctx()) + (kv_q4 ? ", KV Q4" : ", KV Q8") + ").";
+                dl.message = "Model reloaded (ctx=" + std::to_string(engine.n_ctx()) + kv_lbl + ").";
                 dl.status = "Active: " + dl.active_model;
             } else {
                 dl.phase = "error";
@@ -1421,7 +1467,9 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 dl.message = "Loading Vision projector for " + preset.name + "...";
                 dl.status = dl.message;
             }
-            const bool ok = engine.reload_with_options(hw, -1, engine.is_kv_q4(), preset.mmproj_file);
+            const bool ok = engine.reload_with_options(
+                hw, -1, engine.is_kv_q4() && !engine.hardware().auto_kv_q4,
+                preset.mmproj_file, engine.hardware().auto_kv_q4);
             std::lock_guard<std::mutex> lock(dl.mu);
             dl.busy = false;
             if (ok && engine.has_vision()) {
@@ -1449,7 +1497,10 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
         const bool with_vision = (req.get_param_value("with_vision") == "1") && !selected->mmproj_file.empty();
         const bool want_mmproj = with_vision || (!selected->mmproj_file.empty() && is_file_complete(selected->mmproj_file));
         const int ctx_ov = parse_ctx_param(req.get_param_value("ctx"));
-        const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
+        bool kv_q4 = false;
+        bool allow_auto_kv = true;
+        parse_kv_mode(req.get_param_value("kv_mode"), req.get_param_value("kv_q4"),
+                      req.has_param("kv_q4"), kv_q4, allow_auto_kv);
 
         std::lock_guard<std::mutex> wlock(worker_mu);
         {
@@ -1491,7 +1542,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
             engine.set_hardware(nhw);
         }
         const ModelPreset preset = *selected;
-        worker = std::thread([&engine, &dl, preset, kv_q4, ctx_ov, with_vision, want_mmproj]() {
+        worker = std::thread([&engine, &dl, preset, kv_q4, allow_auto_kv, ctx_ov, with_vision, want_mmproj]() {
             const bool has_draft = !preset.draft_file.empty();
             const int file_count = 1 + (has_draft ? 1 : 0) + (with_vision ? 1 : 0);
             const uint64_t grand_total = preset.main_bytes + (has_draft ? preset.draft_bytes : 0ULL) +
@@ -1540,7 +1591,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
             }
 
             const std::string mmproj_to_load = (want_mmproj && is_file_complete(preset.mmproj_file)) ? preset.mmproj_file : "";
-            if (engine.load(preset.main_file, preset.draft_file, engine.hardware(), ctx_ov, true, kv_q4, true, mmproj_to_load)) {
+            if (engine.load(preset.main_file, preset.draft_file, engine.hardware(), ctx_ov, true,
+                            kv_q4, true, mmproj_to_load, allow_auto_kv)) {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "ready";
@@ -1568,19 +1620,28 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     svr.Post("/api/download_url", [&](const httplib::Request& req, httplib::Response& res) {
         std::string raw_url = req.get_param_value("url");
         std::string mode_param = req.get_param_value("mode");
+        std::string kv_mode_param = req.get_param_value("kv_mode");
+        std::string kv_q4_param = req.get_param_value("kv_q4");
+        bool has_kv_q4 = req.has_param("kv_q4");
         int ctx_ov = parse_ctx_param(req.get_param_value("ctx"));
-        bool kv_q4 = (req.get_param_value("kv_q4") == "1");
         if (raw_url.empty() && !req.body.empty()) {
             try {
                 auto j = nlohmann::json::parse(req.body);
                 if (j.contains("url") && j["url"].is_string()) raw_url = j["url"].get<std::string>();
                 if (j.contains("mode") && j["mode"].is_string()) mode_param = j["mode"].get<std::string>();
+                if (j.contains("kv_mode") && j["kv_mode"].is_string()) kv_mode_param = j["kv_mode"].get<std::string>();
                 if (j.contains("ctx") && j["ctx"].is_number_integer()) {
                     ctx_ov = std::clamp(j["ctx"].get<int>(), 0, 131072);
                 }
-                if (j.contains("kv_q4") && j["kv_q4"].is_boolean()) kv_q4 = j["kv_q4"].get<bool>();
+                if (j.contains("kv_q4") && j["kv_q4"].is_boolean()) {
+                    has_kv_q4 = true;
+                    kv_q4_param = j["kv_q4"].get<bool>() ? "1" : "0";
+                }
             } catch (...) {}
         }
+        bool kv_q4 = false;
+        bool allow_auto_kv = true;
+        parse_kv_mode(kv_mode_param, kv_q4_param, has_kv_q4, kv_q4, allow_auto_kv);
 
         std::string norm_url;
         std::string fname;
@@ -1625,7 +1686,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
             }
             engine.set_hardware(nhw);
         }
-        worker = std::thread([&engine, &dl, norm_url, dest, fname, ctx_ov, kv_q4]() {
+        worker = std::thread([&engine, &dl, norm_url, dest, fname, ctx_ov, kv_q4, allow_auto_kv]() {
             const bool ok = download_file_with_progress(norm_url, dest, 0ULL, 1, 1, 0ULL, 0ULL, dl);
             if (!ok) {
                 std::lock_guard<std::mutex> lock(dl.mu);
@@ -1648,7 +1709,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
                 dl.message = "Loading " + fname + " into memory...";
                 dl.status = dl.message;
             }
-            if (engine.load(dest, "", engine.hardware(), ctx_ov, true, kv_q4)) {
+            if (engine.load(dest, "", engine.hardware(), ctx_ov, true, kv_q4, true, "", allow_auto_kv)) {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "ready";
@@ -1675,7 +1736,10 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
 
     svr.Post("/api/load_local", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string file = req.get_param_value("file");
-        const bool kv_q4 = (req.get_param_value("kv_q4") == "1");
+        bool kv_q4 = false;
+        bool allow_auto_kv = true;
+        parse_kv_mode(req.get_param_value("kv_mode"), req.get_param_value("kv_q4"),
+                      req.has_param("kv_q4"), kv_q4, allow_auto_kv);
         const int ctx_ov = parse_ctx_param(req.get_param_value("ctx"));
         if (!is_safe_gguf_filename(file)) {
             res.set_content("{\"ok\":false,\"message\":\"Invalid GGUF filename.\"}", "application/json");
@@ -1721,8 +1785,8 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
             }
             engine.set_hardware(nhw);
         }
-        worker = std::thread([&engine, &dl, full_path, file, kv_q4, ctx_ov]() {
-            if (engine.load(full_path, "", engine.hardware(), ctx_ov, true, kv_q4)) {
+        worker = std::thread([&engine, &dl, full_path, file, kv_q4, allow_auto_kv, ctx_ov]() {
+            if (engine.load(full_path, "", engine.hardware(), ctx_ov, true, kv_q4, true, "", allow_auto_kv)) {
                 std::lock_guard<std::mutex> lock(dl.mu);
                 dl.busy = false;
                 dl.phase = "ready";
@@ -2029,7 +2093,7 @@ inline void start_web_server(InferenceEngine& engine, int port, float conf_thres
     });
 
     std::cout << "\n===========================================================\n";
-    std::cout << "  pcore-infer v4.0.0 ready!\n";
+    std::cout << "  pcore-infer v4.1.0 ready!\n";
     std::cout << "  Browser UI : http://localhost:" << port << "\n";
     std::cout << "  OpenAI API : http://localhost:" << port << "/v1\n";
     if (host != "127.0.0.1") {

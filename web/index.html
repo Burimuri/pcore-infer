@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>pcore-infer v4.0.0 — Local AI</title>
+<title>pcore-infer v4.1.0 — Local AI</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <header>
   <div class="hdr-left">
     <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
-    <strong>&#9889; pcore-infer v4.0.0</strong>
+    <strong>&#9889; pcore-infer v4.1.0</strong>
     <span class="badge" id="hw">Loading...</span>
     <span class="badge-gpu" id="vram-pill" style="display:none"></span>
     <div class="mdl-wrap" id="mdl-wrap">
@@ -79,10 +79,11 @@
       </label>
       <label class="s-field">KV-Cache Quant
         <select id="s-kv" onchange="saveSettings()">
-          <option value="q8">Q8_0 (Default)</option>
-          <option value="q4">Q4_0 (Half VRAM/RAM)</option>
+          <option value="auto">Auto (Smart)</option>
+          <option value="q8">Q8_0 (Max Quality)</option>
+          <option value="q4">Q4_0 (Save VRAM)</option>
         </select>
-        <span class="s-hint">Higher density frees VRAM for more GPU layers.</span>
+        <span class="s-hint">Auto picks Q4_0 only when it fits more GPU layers/experts.</span>
       </label>
       <label class="s-field">Max Tokens
         <input id="s-max" type="number" min="128" max="4096" step="64" onchange="saveSettings()">
@@ -98,6 +99,10 @@
       <div class="s-field full s-row">
         <button class="p-btn resume" id="apply-load-btn" type="button" onclick="applyLoadSettings()">Apply Context / KV &amp; Reload Model</button>
         <span class="s-hint" id="apply-load-hint">Reloads the active model with your Context Size &amp; KV-Cache Quant.</span>
+      </div>
+      <div class="s-field full">
+        <span>Hardware &amp; Efficiency</span>
+        <div class="hw-strip" id="hw-telemetry">Detecting hardware...</div>
       </div>
       <label class="s-field full s-check">
         <input id="s-autosw" type="checkbox" onchange="saveSettings()">

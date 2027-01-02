@@ -146,7 +146,8 @@ public:
               bool enable_draft = true,
               bool kv_q4 = false,
               bool allow_auto_skip_draft = true,
-              const std::string& mmproj_path = "")
+              const std::string& mmproj_path = "",
+              bool allow_auto_kv_q4 = false)
     {
         std::lock_guard<std::mutex> lock(mu_);
         unload_unlocked();
@@ -157,9 +158,9 @@ public:
         last_enable_draft_ = enable_draft;
         last_kv_q4_ = kv_q4;
         last_allow_auto_skip_draft_ = allow_auto_skip_draft;
+        last_allow_auto_kv_q4_ = allow_auto_kv_q4;
         n_ctx_ = (ctx_override > 0) ? ctx_override : hw.recommended_ctx;
         use_draft_ = enable_draft;
-        kv_q4_ = kv_q4;
 
         llama_backend_init();
 #if defined(__linux__)
@@ -170,7 +171,10 @@ public:
 #endif
 
         HardwareProfile planned = hw;
-        HardwareAuto::plan_offload(planned, main_path, (enable_draft ? draft_path : ""), n_ctx_, kv_q4, allow_auto_skip_draft);
+        HardwareAuto::plan_offload(planned, main_path, (enable_draft ? draft_path : ""),
+                                   n_ctx_, kv_q4, allow_auto_skip_draft, allow_auto_kv_q4);
+        const bool effective_kv_q4 = kv_q4 || planned.auto_kv_q4;
+        kv_q4_ = effective_kv_q4;
         {
             std::lock_guard<std::mutex> hlock(hw_mu_);
             hw_ = planned;
@@ -190,8 +194,23 @@ public:
             if (!ec) main_file_mb = static_cast<uint64_t>(sz) / (1024ULL * 1024ULL);
         }
 
+        const bool cpu_does_weights = (planned.recommended_ngl_main < 999) || planned.use_moe_cpu_override;
+        const uint64_t cpu_wt_mb = (planned.compute_mode == ComputeMode::CPU_ONLY)
+            ? main_file_mb
+            : planned.cpu_resident_mb;
+        const bool ram_fits_repack = (planned.avail_ram_mb == 0)
+            || (cpu_wt_mb == 0)
+            || (cpu_wt_mb <= (planned.avail_ram_mb * 80ULL) / 100ULL);
+        planned.cpu_repack_active = cpu_does_weights && ram_fits_repack;
+
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = planned.recommended_ngl_main;
+        if (cpu_does_weights) {
+            // Prevent llama.cpp from downgrading GPU_Host/CPU_REPACK buffers back to plain CPU
+            // when mmap is active; skip extra repack buffers if RAM headroom is tight.
+            mparams.no_host = true;
+            mparams.use_extra_bufts = ram_fits_repack;
+        }
 #if defined(__APPLE__)
         // Unified Memory on Apple Silicon: mmap is zero-copy; mlock risks memory pressure/swap.
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
@@ -236,15 +255,52 @@ public:
             return false;
         }
 
+        // Adaptive batch/ubatch sizing based on compute residency & VRAM headroom.
+        const bool full_gpu_fast = (planned.compute_mode != ComputeMode::CPU_ONLY) &&
+                                   (planned.recommended_ngl_main >= 999) &&
+                                   !planned.use_moe_cpu_override &&
+                                   (planned.is_cuda || planned.gpu_free_mb >= 6144
+#if defined(__APPLE__)
+                                    || true
+#endif
+                                   );
+        if (planned.compute_mode == ComputeMode::CPU_ONLY) {
+            n_batch_ = 512;
+            n_ubatch_ = 512;
+        } else if (full_gpu_fast) {
+            n_batch_ = 2048;
+            n_ubatch_ = 1024;
+        } else {
+            n_batch_ = 1024;
+            n_ubatch_ = 512;
+        }
+        n_batch_ = (std::max)(1, (std::min)(n_batch_, n_ctx_));
+        n_ubatch_ = (std::max)(1, (std::min)(n_ubatch_, n_batch_));
+        planned.active_n_batch = n_batch_;
+        planned.active_n_ubatch = n_ubatch_;
+        planned.swa_compact = true;
+
+        {
+            std::lock_guard<std::mutex> hlock(hw_mu_);
+            hw_ = planned;
+        }
+
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = static_cast<uint32_t>(n_ctx_);
         cparams.n_batch = static_cast<uint32_t>(n_batch_);
-        cparams.n_ubatch = 512;
+        cparams.n_ubatch = static_cast<uint32_t>(n_ubatch_);
+        cparams.n_seq_max = 1;
         cparams.n_threads = planned.p_cores;
-        cparams.n_threads_batch = planned.p_cores;
-        cparams.type_k = kv_q4_ ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
-        cparams.type_v = kv_q4_ ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+        cparams.n_threads_batch = (std::max)(planned.p_cores, planned.total_cores);
+        cparams.type_k = effective_kv_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+        cparams.type_v = effective_kv_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.swa_full = false;
+        cparams.no_perf = true;
+        cparams.op_offload = true;
+        cparams.offload_kqv = (planned.compute_mode != ComputeMode::CPU_ONLY);
+        cparams.abort_callback = &InferenceEngine::abort_cb;
+        cparams.abort_callback_data = this;
 
         ctx_main_ = llama_init_from_model(model_main_, cparams);
         if (!ctx_main_) {
@@ -258,6 +314,19 @@ public:
             }
             std::cerr << "[pcore] " << err << "\n";
             return false;
+        }
+
+        // Phase-aware dual threadpools:
+        // - tp_decode_: pinned strictly to P-Cores for low-latency decode & speculative verify
+        // - tp_batch_: uses all physical P+E cores during prompt prefill & vision eval
+        const auto p_ids = CpuTopology::p_core_ids();
+        const auto all_ids = CpuTopology::all_physical_core_ids();
+        tp_decode_ = create_threadpool(p_ids, planned.p_cores, cpu_does_weights, cpu_does_weights ? 50u : 0u, true);
+        if (planned.total_cores > planned.p_cores) {
+            tp_batch_ = create_threadpool(all_ids, planned.total_cores, false, 0u, false);
+        }
+        if (tp_decode_) {
+            llama_attach_threadpool(ctx_main_, tp_decode_, tp_batch_ ? tp_batch_ : tp_decode_);
         }
 
         vocab_main_ = llama_model_get_vocab(model_main_);
@@ -277,6 +346,10 @@ public:
                     dparams.n_threads_batch = planned.draft_threads;
                     ctx_draft_ = llama_init_from_model(model_draft_, dparams);
                     if (ctx_draft_) {
+                        tp_draft_ = create_threadpool(p_ids, planned.draft_threads, false, 0u, false);
+                        if (tp_draft_) {
+                            llama_attach_threadpool(ctx_draft_, tp_draft_, tp_draft_);
+                        }
                         vocab_draft_ = v_draft;
                         n_vocab_draft_ = llama_vocab_n_tokens(v_draft);
                     } else {
@@ -296,7 +369,7 @@ public:
             if (std::filesystem::exists(mmproj_path, ec) && std::filesystem::is_regular_file(mmproj_path, ec)) {
                 mtmd_context_params mp = mtmd_context_params_default();
                 mp.use_gpu = (planned.compute_mode != ComputeMode::CPU_ONLY);
-                mp.n_threads = planned.p_cores;
+                mp.n_threads = (std::max)(planned.p_cores, planned.total_cores);
                 mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
                 mp.warmup = false;
                 mtmd_ctx_ = mtmd_init_from_file(mmproj_path.c_str(), model_main_, mp);
@@ -372,6 +445,13 @@ public:
         neural_main_ms_ = 0.0;
         neural_hits_total_ = 0;
         auto_neural_paused_ = false;
+        std::cerr << "[pcore] Tuning: batch=" << n_batch_ << "/" << n_ubatch_
+                  << ", swa_compact=ON"
+                  << ", cpu_repack=" << (planned.cpu_repack_active ? "ON" : "OFF")
+                  << ", kv=" << (effective_kv_q4 ? (planned.auto_kv_q4 ? "Q4_0(auto)" : "Q4_0") : "Q8_0")
+                  << ", pools=P:" << planned.p_cores
+                  << (tp_batch_ ? ("/Batch:" + std::to_string(planned.total_cores)) : "")
+                  << "\n";
         return true;
     }
 
@@ -383,6 +463,7 @@ public:
         bool en_draft = true;
         bool kv_q4 = false;
         bool auto_skip = true;
+        bool auto_kv = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (last_main_.empty()) return false;
@@ -393,14 +474,16 @@ public:
             en_draft = last_enable_draft_;
             kv_q4 = last_kv_q4_;
             auto_skip = last_allow_auto_skip_draft_;
+            auto_kv = last_allow_auto_kv_q4_;
         }
-        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4, auto_skip, mmproj_p);
+        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4, auto_skip, mmproj_p, auto_kv);
     }
 
     bool reload_with_options(const HardwareProfile& hw,
                              int ctx_override,
                              bool kv_q4,
-                             const std::string& mmproj_override) {
+                             const std::string& mmproj_override,
+                             bool allow_auto_kv_q4 = false) {
         std::string main_p;
         std::string draft_p;
         std::string mmproj_p;
@@ -417,7 +500,7 @@ public:
             en_draft = last_enable_draft_;
             auto_skip = last_allow_auto_skip_draft_;
         }
-        return load(main_p, draft_p, hw, eff_ctx, en_draft, kv_q4, auto_skip, mmproj_p);
+        return load(main_p, draft_p, hw, eff_ctx, en_draft, kv_q4, auto_skip, mmproj_p, allow_auto_kv_q4);
     }
 
     void unload() {
@@ -519,9 +602,30 @@ public:
     {
         std::lock_guard<std::mutex> lock(mu_);
         cancel_requested_.store(false, std::memory_order_relaxed);
+        struct AbortGuard {
+            std::atomic<std::atomic<bool>*>& slot;
+            explicit AbortGuard(std::atomic<std::atomic<bool>*>& s, std::atomic<bool>* flag) : slot(s) {
+                slot.store(flag, std::memory_order_relaxed);
+            }
+            ~AbortGuard() { slot.store(nullptr, std::memory_order_relaxed); }
+        } abort_guard(active_ext_cancel_, cfg.cancel_flag);
         const auto t_req_start = std::chrono::high_resolution_clock::now();
         GenerationStats stats;
         if (!ctx_main_ || messages.empty() || cfg.max_tokens <= 0) return stats;
+
+        struct PoolGuard {
+            ggml_threadpool_t tp_dec;
+            ggml_threadpool_t tp_bat;
+            ggml_threadpool_t tp_dft;
+            bool dec_on = false;
+            bool bat_on = false;
+            bool dft_on = false;
+            ~PoolGuard() {
+                if (dft_on && tp_dft) ggml_threadpool_pause(tp_dft);
+                if (bat_on && tp_bat) ggml_threadpool_pause(tp_bat);
+                if (dec_on && tp_dec) ggml_threadpool_pause(tp_dec);
+            }
+        } pools{tp_decode_, tp_batch_, tp_draft_};
 
         auto is_cancelled = [&]() {
             return cancel_requested_.load(std::memory_order_relaxed) ||
@@ -610,6 +714,16 @@ public:
                 return stats;
             }
 
+            if (pools.tp_bat) {
+                ggml_threadpool_resume(pools.tp_bat);
+                pools.bat_on = true;
+                llama_attach_threadpool(ctx_main_, pools.tp_bat, pools.tp_bat);
+            } else if (pools.tp_dec) {
+                ggml_threadpool_resume(pools.tp_dec);
+                pools.dec_on = true;
+                llama_attach_threadpool(ctx_main_, pools.tp_dec, pools.tp_dec);
+            }
+
             llama_pos new_n_past = 0;
             const int32_t eval_rc = mtmd_helper_eval_chunks(
                 mtmd_ctx_, ctx_main_, chunks.get(), 0, 0, n_batch_, true, &new_n_past);
@@ -694,6 +808,16 @@ public:
             }
 
             // 2. Chunked prefill only for new tokens starting at common_len
+            const bool use_batch_pool = (pools.tp_bat != nullptr) && ((n_prompt - common_len) >= 16);
+            if (use_batch_pool) {
+                ggml_threadpool_resume(pools.tp_bat);
+                pools.bat_on = true;
+                llama_attach_threadpool(ctx_main_, pools.tp_bat, pools.tp_bat);
+            } else if (pools.tp_dec) {
+                ggml_threadpool_resume(pools.tp_dec);
+                pools.dec_on = true;
+                llama_attach_threadpool(ctx_main_, pools.tp_dec, pools.tp_dec);
+            }
             for (int pos = common_len; pos < n_prompt; pos += n_batch_) {
                 if (is_cancelled()) {
                     clear_cache_unlocked();
@@ -770,6 +894,19 @@ public:
         auto t0 = std::chrono::high_resolution_clock::now();
         stats.ttft_ms = std::chrono::duration<double, std::milli>(t0 - t_req_start).count();
 
+        // Switch back from P+E batch pool to strictly pinned P-Core decode/verify pool.
+        if (pools.bat_on && pools.tp_bat) {
+            ggml_threadpool_pause(pools.tp_bat);
+            pools.bat_on = false;
+        }
+        if (pools.tp_dec) {
+            if (!pools.dec_on) {
+                ggml_threadpool_resume(pools.tp_dec);
+                pools.dec_on = true;
+            }
+            llama_attach_threadpool(ctx_main_, pools.tp_dec, pools.tp_dec);
+        }
+
         // 3. Generation loop (2-stage drafting with smart auto-gating + context shifting)
         while (stats.tokens_generated < cfg.max_tokens) {
             if (is_cancelled()) {
@@ -802,6 +939,10 @@ public:
                 }
                 if (guessed.empty() && allow_neural_cfg && max_neural_allowed > 0 &&
                     (!allow_auto_gate || !auto_neural_paused_)) {
+                    if (pools.tp_dft && !pools.dft_on) {
+                        ggml_threadpool_resume(pools.tp_dft);
+                        pools.dft_on = true;
+                    }
                     auto td0 = std::chrono::steady_clock::now();
                     int hist_len = static_cast<int>(history.size());
                     bool ok = true;
@@ -915,6 +1056,10 @@ public:
                     const double saved_ms = static_cast<double>(neural_hits_total_) * avg_main;
                     if (saved_ms < neural_draft_ms_ * 1.05) {
                         auto_neural_paused_ = true;
+                        if (pools.dft_on && pools.tp_dft) {
+                            ggml_threadpool_pause(pools.tp_dft);
+                            pools.dft_on = false;
+                        }
                     }
                 }
                 if (guessed.size() >= 3 && accepted == static_cast<int>(guessed.size())) {
@@ -1032,10 +1177,21 @@ private:
         if (mtmd_ctx_) { mtmd_free(mtmd_ctx_); mtmd_ctx_ = nullptr; }
 #endif
         mmproj_name_.clear();
-        if (ctx_draft_) { llama_free(ctx_draft_); ctx_draft_ = nullptr; }
+        if (ctx_draft_) {
+            llama_detach_threadpool(ctx_draft_);
+            llama_free(ctx_draft_);
+            ctx_draft_ = nullptr;
+        }
         if (model_draft_) { llama_model_free(model_draft_); model_draft_ = nullptr; }
-        if (ctx_main_) { llama_free(ctx_main_); ctx_main_ = nullptr; }
+        if (ctx_main_) {
+            llama_detach_threadpool(ctx_main_);
+            llama_free(ctx_main_);
+            ctx_main_ = nullptr;
+        }
         if (model_main_) { llama_model_free(model_main_); model_main_ = nullptr; }
+        if (tp_draft_) { ggml_threadpool_free(tp_draft_); tp_draft_ = nullptr; }
+        if (tp_batch_) { ggml_threadpool_free(tp_batch_); tp_batch_ = nullptr; }
+        if (tp_decode_) { ggml_threadpool_free(tp_decode_); tp_decode_ = nullptr; }
         vocab_main_ = nullptr;
         vocab_draft_ = nullptr;
         n_vocab_ = 0;
@@ -1060,6 +1216,54 @@ private:
             think_end_tag_.clear();
         }
         model_name_.clear();
+    }
+
+    static bool abort_cb(void* data) {
+        auto* self = static_cast<InferenceEngine*>(data);
+        if (!self) return false;
+        if (self->cancel_requested_.load(std::memory_order_relaxed)) return true;
+        auto* ext = self->active_ext_cancel_.load(std::memory_order_relaxed);
+        return ext && ext->load(std::memory_order_relaxed);
+    }
+
+    static ggml_threadpool_t create_threadpool(const std::vector<int>& core_ids,
+                                               int n_threads,
+                                               bool high_prio,
+                                               uint32_t poll,
+                                               bool strict_cpu) {
+        const int nt = (std::max)(1, (std::min)(n_threads, GGML_MAX_N_THREADS));
+        ggml_threadpool_params tp = ggml_threadpool_params_default(nt);
+        tp.paused = true;
+        tp.poll = poll;
+#if defined(_WIN32)
+        tp.prio = high_prio ? GGML_SCHED_PRIO_HIGH : GGML_SCHED_PRIO_NORMAL;
+#else
+        (void)high_prio;
+        tp.prio = GGML_SCHED_PRIO_NORMAL;
+#endif
+#if !defined(__APPLE__)
+        int set_cnt = 0;
+        for (int id : core_ids) {
+            if (set_cnt >= nt) break;
+            if (id < 0 || id >= GGML_MAX_N_THREADS) continue;
+#if defined(_WIN32)
+            if (id >= 64) continue; // ggml-cpu Windows affinity mask uses 64-bit DWORD_PTR
+#endif
+            tp.cpumask[id] = true;
+            ++set_cnt;
+        }
+        if (set_cnt < nt) {
+            std::memset(tp.cpumask, 0, sizeof(tp.cpumask));
+            tp.strict_cpu = false;
+        } else {
+            tp.strict_cpu = strict_cpu;
+        }
+#else
+        (void)core_ids;
+        (void)strict_cpu;
+        tp.strict_cpu = false;
+#endif
+        return ggml_threadpool_new(&tp);
     }
 
     static bool vocabs_compatible(const llama_vocab* main_v, const llama_vocab* draft_v) {
@@ -1378,6 +1582,7 @@ private:
     mutable std::mutex mu_;
     mutable std::mutex hw_mu_;
     std::atomic<bool> cancel_requested_{false};
+    std::atomic<std::atomic<bool>*> active_ext_cancel_{nullptr};
     std::atomic<bool> think_capable_{false};
     common_chat_templates_ptr chat_tmpls_;
     std::string think_start_tag_;
@@ -1396,12 +1601,16 @@ private:
     bool last_enable_draft_ = true;
     bool last_kv_q4_ = false;
     bool last_allow_auto_skip_draft_ = true;
+    bool last_allow_auto_kv_q4_ = false;
     std::string model_name_;
     std::string mmproj_name_;
     llama_model* model_main_ = nullptr;
     llama_context* ctx_main_ = nullptr;
     llama_model* model_draft_ = nullptr;
     llama_context* ctx_draft_ = nullptr;
+    ggml_threadpool_t tp_decode_ = nullptr;
+    ggml_threadpool_t tp_batch_ = nullptr;
+    ggml_threadpool_t tp_draft_ = nullptr;
 #ifdef PCORE_ENABLE_MTMD
     mtmd_context* mtmd_ctx_ = nullptr;
 #endif
@@ -1416,7 +1625,8 @@ private:
     int32_t n_vocab_ = 0;
     int32_t n_vocab_draft_ = 0;
     int n_ctx_ = 4096;
-    const int n_batch_ = 1024;
+    int n_batch_ = 1024;
+    int n_ubatch_ = 512;
     bool use_draft_ = true;
     bool kv_q4_ = false;
     int neural_eval_rounds_ = 0;

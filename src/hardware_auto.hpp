@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_topology.hpp"
+#include "ggml-cpu.h"
 #include "llama.h"
 #include "offload_plan.hpp"
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #if defined(_WIN32)
@@ -67,6 +69,7 @@ inline bool parse_compute_mode(const std::string& raw, ComputeMode& out) {
 
 struct HardwareProfile {
     int p_cores = 4;
+    int e_cores = 0;
     int total_cores = 4;
     int draft_threads = 4;
     int numa_nodes = 1;
@@ -74,15 +77,23 @@ struct HardwareProfile {
     uint64_t avail_ram_mb = 8192;
     bool has_gpu_backend = false;
     bool is_cuda = false;
+    int gpu_count = 0;
     int recommended_ngl_main = 0;
     int recommended_ngl_draft = 0;
     int recommended_ctx = 4096;
     int n_layer = 0;
     int moe_gpu_expert_layers = 0;
     uint64_t main_gpu_mb = 0;
+    uint64_t cpu_resident_mb = 0;
     uint64_t kv_main_mb = 0;
     bool use_moe_cpu_override = false;
     bool skip_neural_draft = false;
+    bool auto_kv_q4 = false;
+    bool cpu_repack_active = false;
+    bool swa_compact = true;
+    int active_n_batch = 1024;
+    int active_n_ubatch = 512;
+    std::string cpu_simd;
     std::string summary;
 
     ComputeMode requested_mode = ComputeMode::HYBRID_AUTO;
@@ -115,11 +126,74 @@ public:
             || std::strcmp(raw, "RPC") == 0;
     }
 
+    static std::string detect_cpu_simd() {
+        std::string s;
+        auto add = [&](const char* tok) {
+            if (!s.empty()) s += " + ";
+            s += tok;
+        };
+        if (ggml_cpu_has_avx512()) {
+            add("AVX-512");
+            if (ggml_cpu_has_avx512_vnni()) add("VNNI");
+            if (ggml_cpu_has_amx_int8()) add("AMX");
+        } else if (ggml_cpu_has_avx2()) {
+            add("AVX2");
+            if (ggml_cpu_has_avx_vnni()) add("VNNI");
+            else if (ggml_cpu_has_fma()) add("FMA");
+        } else if (ggml_cpu_has_neon()) {
+            add("NEON");
+            if (ggml_cpu_has_dotprod()) add("DOTPROD");
+        } else if (ggml_cpu_has_avx()) {
+            add("AVX");
+        } else {
+            add("Scalar");
+        }
+        return s;
+    }
+
+    static void refresh_ram(HardwareProfile& p) {
+#if defined(_WIN32)
+        MEMORYSTATUSEX mem{};
+        mem.dwLength = sizeof(mem);
+        if (GlobalMemoryStatusEx(&mem)) {
+            p.total_ram_mb = mem.ullTotalPhys / (1024ULL * 1024ULL);
+            p.avail_ram_mb = mem.ullAvailPhys / (1024ULL * 1024ULL);
+        }
+#elif defined(__linux__)
+        struct sysinfo si{};
+        if (sysinfo(&si) == 0) {
+            p.total_ram_mb = (static_cast<uint64_t>(si.totalram) * si.mem_unit) / (1024ULL * 1024ULL);
+            p.avail_ram_mb = (static_cast<uint64_t>(si.freeram) * si.mem_unit) / (1024ULL * 1024ULL);
+        }
+        // Prefer MemAvailable from /proc/meminfo since Linux page cache counts as reclaimable RAM.
+        std::ifstream mi("/proc/meminfo");
+        if (mi) {
+            std::string key;
+            uint64_t val_kb = 0;
+            std::string unit;
+            while (mi >> key >> val_kb >> unit) {
+                if (key == "MemAvailable:") {
+                    p.avail_ram_mb = val_kb / 1024ULL;
+                    break;
+                }
+            }
+        }
+#elif defined(__APPLE__)
+        uint64_t memsize = 0;
+        size_t len = sizeof(memsize);
+        if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+            p.total_ram_mb = memsize / (1024ULL * 1024ULL);
+            p.avail_ram_mb = (p.total_ram_mb * 2) / 3;
+        }
+#endif
+    }
+
     // Queries free/total VRAM via ggml's backend-agnostic device API.
     // On CUDA this delegates to cudaMemGetInfo; on Vulkan it uses VK_EXT_memory_budget.
     static void probe_gpu(HardwareProfile& p) {
         p.gpu_probed = true;
         p.gpu_available = false;
+        p.gpu_count = 0;
         p.gpu_backend.clear();
         p.gpu_name.clear();
         p.build_gpu_backend.clear();
@@ -141,32 +215,34 @@ public:
         auto scan_type = [&](enum ggml_backend_dev_type want) -> bool {
             uint64_t sum_free = 0;
             uint64_t sum_total = 0;
-            bool found = false;
+            int count = 0;
             for (size_t i = 0; i < dev_count; ++i) {
                 ggml_backend_dev_t dev = ggml_backend_dev_get(i);
                 if (!dev || ggml_backend_dev_type(dev) != want) continue;
                 size_t free_b = 0;
                 size_t total_b = 0;
                 ggml_backend_dev_memory(dev, &free_b, &total_b);
-                if (!found) {
+                if (count == 0) {
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                     const char* rname = reg ? ggml_backend_reg_name(reg) : nullptr;
                     p.gpu_backend = normalize_backend_name(rname);
                     const char* desc = ggml_backend_dev_description(dev);
                     p.gpu_name = desc ? desc : "";
-                    found = true;
                 }
+                count++;
                 sum_free += static_cast<uint64_t>(free_b);
                 sum_total += static_cast<uint64_t>(total_b);
             }
-            if (found) {
+            if (count > 0) {
                 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+                p.gpu_count = count;
                 p.gpu_free_mb = sum_free / kMiB;
                 p.gpu_total_mb = sum_total / kMiB;
                 p.gpu_available = true;
                 p.is_cuda = (p.gpu_backend == "CUDA");
+                return true;
             }
-            return found;
+            return false;
         };
 
         if (!scan_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
@@ -200,24 +276,30 @@ public:
         const std::string numa = (p.numa_nodes > 1)
             ? (" | " + std::to_string(p.numa_nodes) + " NUMA")
             : "";
+        const std::string cores_str = (p.e_cores > 0)
+            ? (std::to_string(p.p_cores) + "P+" + std::to_string(p.e_cores) + "E Cores")
+            : (std::to_string(p.p_cores) + " P-Cores");
         if (p.compute_mode == ComputeMode::CPU_ONLY) {
-            return "CPU-Only: " + std::to_string(p.p_cores) + " P-Cores" + numa;
+            return "CPU-Only: " + cores_str + numa;
         }
 #if defined(__APPLE__)
-        return "Apple Silicon: Metal GPU (Unified Memory) + " + std::to_string(p.p_cores) + " P-Cores";
+        return "Apple Silicon: Metal GPU (Unified Memory) + " + cores_str;
 #else
         const std::string backend = p.gpu_backend.empty() ? "GPU" : p.gpu_backend;
+        const std::string gpu_str = (p.gpu_count > 1)
+            ? (std::to_string(p.gpu_count) + "x " + backend + " GPU")
+            : (backend + " GPU");
         if (p.compute_mode == ComputeMode::GPU_ONLY) {
-            return "GPU-Only: " + backend + " GPU" + numa;
+            return "GPU-Only: " + gpu_str + numa;
         }
-        return "Hybrid: " + backend + " GPU + " + std::to_string(p.p_cores) + " P-Cores" + numa;
+        return "Hybrid: " + gpu_str + " + " + cores_str + numa;
 #endif
     }
 
     static HardwareProfile detect(ComputeMode mode = ComputeMode::HYBRID_AUTO) {
         HardwareProfile p;
 
-        // 1. Detect P-Cores & NUMA nodes
+        // 1. Detect P-Cores, E-Cores, SIMD ISA & NUMA nodes
         auto cores = CpuTopology::detect();
         int p_cnt = 0;
         for (const auto& c : cores) {
@@ -225,31 +307,13 @@ public:
         }
         p.p_cores = (p_cnt > 0) ? p_cnt : 4;
         p.total_cores = (std::max)(p.p_cores, CpuTopology::total_physical_cores());
+        p.e_cores = (std::max)(0, p.total_cores - p.p_cores);
         p.draft_threads = (std::max)(1, (std::min)(4, p.p_cores));
         p.numa_nodes = detect_numa_nodes();
+        p.cpu_simd = detect_cpu_simd();
 
-        // 2. Detect RAM
-#if defined(_WIN32)
-        MEMORYSTATUSEX mem{};
-        mem.dwLength = sizeof(mem);
-        if (GlobalMemoryStatusEx(&mem)) {
-            p.total_ram_mb = mem.ullTotalPhys / (1024ULL * 1024ULL);
-            p.avail_ram_mb = mem.ullAvailPhys / (1024ULL * 1024ULL);
-        }
-#elif defined(__linux__)
-        struct sysinfo si{};
-        if (sysinfo(&si) == 0) {
-            p.total_ram_mb = (static_cast<uint64_t>(si.totalram) * si.mem_unit) / (1024ULL * 1024ULL);
-            p.avail_ram_mb = (static_cast<uint64_t>(si.freeram) * si.mem_unit) / (1024ULL * 1024ULL);
-        }
-#elif defined(__APPLE__)
-        uint64_t memsize = 0;
-        size_t len = sizeof(memsize);
-        if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
-            p.total_ram_mb = memsize / (1024ULL * 1024ULL);
-            p.avail_ram_mb = (p.total_ram_mb * 2) / 3;
-        }
-#endif
+        // 2. Detect RAM (prefers MemAvailable on Linux)
+        refresh_ram(p);
 
         // 3. Choose safe context size based on RAM
         if (p.total_ram_mb >= 30000) p.recommended_ctx = 8192;
@@ -476,19 +540,26 @@ public:
                              const std::string& draft_path,
                              int n_ctx,
                              bool kv_q4,
-                             bool allow_auto_skip_draft = true) {
+                             bool allow_auto_skip_draft = true,
+                             bool allow_auto_kv_q4 = false) {
+        refresh_ram(hw);
         hw.warning.clear();
         hw.offload_detail.clear();
         hw.skip_neural_draft = false;
+        hw.auto_kv_q4 = false;
+        hw.cpu_repack_active = false;
+        hw.swa_compact = true;
         hw.n_layer = 0;
         hw.moe_gpu_expert_layers = 0;
         hw.main_gpu_mb = 0;
+        hw.cpu_resident_mb = 0;
         hw.kv_main_mb = 0;
 
         if (hw.compute_mode == ComputeMode::CPU_ONLY) {
             hw.recommended_ngl_main = 0;
             hw.recommended_ngl_draft = 0;
             hw.use_moe_cpu_override = false;
+            hw.cpu_resident_mb = bytes_to_mib_ceil(inspect_gguf(main_path).file_bytes);
             hw.offload_detail = "All layers on " + std::to_string(hw.p_cores)
                               + " pinned P-Cores (2-stage drafting on CPU)";
             hw.summary = make_summary(hw);
@@ -500,6 +571,7 @@ public:
         const GgufLayout apple_layout = inspect_gguf(main_path);
         hw.n_layer = apple_layout.n_layer;
         hw.main_gpu_mb = bytes_to_mib_ceil(apple_layout.file_bytes);
+        hw.cpu_resident_mb = 0;
         hw.kv_main_mb = estimate_kv_mb(apple_layout, n_ctx, kv_q4);
         hw.recommended_ngl_main = 999;
         hw.recommended_ngl_draft = 999;
@@ -516,6 +588,7 @@ public:
             hw.recommended_ngl_main = 0;
             hw.recommended_ngl_draft = 0;
             hw.use_moe_cpu_override = false;
+            hw.cpu_resident_mb = bytes_to_mib_ceil(inspect_gguf(main_path).file_bytes);
             hw.notice = "No GPU backend available (CPU-only build or no GPU detected) - falling back to CPU-only.";
             hw.offload_detail = "All layers on " + std::to_string(hw.p_cores)
                               + " pinned P-Cores (2-stage drafting on CPU)";
@@ -535,17 +608,22 @@ public:
         if (hw.compute_mode == ComputeMode::GPU_ONLY) {
             plan = plan_gpu_only(hw.gpu_free_mb, main_layout, draft_ptr, n_ctx, kv_q4);
         } else {
-            plan = plan_hybrid(hw.gpu_free_mb, hw.gpu_total_mb, main_layout, draft_ptr, n_ctx, kv_q4, allow_auto_skip_draft);
+            const uint64_t reserve_mb = kVramReserveMb
+                + ((hw.gpu_count > 1) ? static_cast<uint64_t>(hw.gpu_count - 1) * 400ULL : 0ULL);
+            plan = plan_hybrid_smart(hw.gpu_free_mb, hw.gpu_total_mb, main_layout, draft_ptr,
+                                     n_ctx, kv_q4, allow_auto_kv_q4, allow_auto_skip_draft, reserve_mb);
         }
 
         hw.n_layer = main_layout.n_layer;
         hw.moe_gpu_expert_layers = plan.moe_cpu_start_layer;
         hw.main_gpu_mb = plan.main_gpu_mb;
+        hw.cpu_resident_mb = plan.cpu_resident_mb;
         hw.kv_main_mb = plan.kv_main_mb;
         hw.recommended_ngl_main = plan.ngl_main;
         hw.recommended_ngl_draft = plan.ngl_draft;
         hw.use_moe_cpu_override = plan.moe_cpu_override;
         hw.skip_neural_draft = plan.skip_neural_draft;
+        hw.auto_kv_q4 = plan.auto_kv_q4;
         hw.offload_detail = plan.detail;
         hw.warning = plan.warning;
         hw.summary = make_summary(hw);

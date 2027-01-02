@@ -61,9 +61,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "=== pcore-core v1.0 (100% Eigene Engine, Zero Dependencies) ===\n";
+    std::cout << "=== pcore-core v2.0 (100% Eigene Engine, Zero Dependencies) ===\n";
     std::cout << "P-Cores: " << p_cores << " (Pinning: " << (pinned ? "AKTIV" : "Auto")
-              << ") | Layers: " << engine.config().n_layers << "\n\n";
+              << ") | ISA: " << pcore::core::active_simd_name()
+              << " | KV: FP16 | Layers: " << engine.config().n_layers << "\n\n";
 
     auto prompt_tokens = tok.encode(prompt, true);
     const int context = engine.config().max_seq_len;

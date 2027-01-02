@@ -42,12 +42,18 @@ let pendingAttachments = [];
 const MAX_TEXT_FILE_BYTES = 64 * 1024;
 const MAX_IMAGES_PER_MSG = 4;
 
+function normalizeKvMode(v) {
+  if (v === 'q4' || v === '1' || v === true) return 'q4';
+  if (v === 'q8' || v === '0' || v === false) return 'q8';
+  return 'auto';
+}
 function loadSettings() {
-  let s = { sys: '', draft: 'auto', kv: 'q8', ctx: 0, max: 1024, temp: 0.0, topp: 0.9, autosw: false };
+  let s = { sys: '', draft: 'auto', kv: 'auto', ctx: 0, max: 1024, temp: 0.0, topp: 0.9, autosw: false };
   try { Object.assign(s, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch {}
+  s.kv = normalizeKvMode(s.kv);
   document.getElementById('s-sys').value = s.sys || '';
   document.getElementById('s-draft').value = s.draft || 'auto';
-  document.getElementById('s-kv').value = (s.kv === 'q4') ? 'q4' : 'q8';
+  document.getElementById('s-kv').value = s.kv;
   const ctxEl = document.getElementById('s-ctx');
   if (ctxEl) ctxEl.value = String(Number(s.ctx) || 0);
   document.getElementById('s-max').value = Math.max(128, Math.min(4096, Number(s.max) || 1024));
@@ -64,7 +70,7 @@ function getSettings() {
   return {
     sys: document.getElementById('s-sys').value.trim(),
     draft: document.getElementById('s-draft').value,
-    kv: document.getElementById('s-kv').value,
+    kv: normalizeKvMode(document.getElementById('s-kv').value),
     ctx: ctxEl ? (parseInt(ctxEl.value, 10) || 0) : 0,
     max: Math.max(128, Math.min(4096, parseInt(document.getElementById('s-max').value, 10) || 1024)),
     temp: parseFloat(document.getElementById('s-temp').value) || 0,
@@ -81,7 +87,7 @@ function saveSettings() {
 }
 function loadParams() {
   const s = getSettings();
-  return (s.kv === 'q4' ? '&kv_q4=1' : '') + (s.ctx > 0 ? '&ctx=' + s.ctx : '') + modeParam();
+  return '&kv_mode=' + encodeURIComponent(s.kv) + (s.kv === 'q4' ? '&kv_q4=1' : '') + (s.ctx > 0 ? '&ctx=' + s.ctx : '') + modeParam();
 }
 
 function fmtMB(mb) {
@@ -559,7 +565,44 @@ function updateGpuPill(d) {
     pill.className = 'badge-gpu';
   }
   pill.style.display = 'inline-block';
-  pill.title = d.offload_detail || d.warning || '';
+  const extra = [];
+  if (d.cpu_simd) extra.push(`ISA: ${d.cpu_simd}`);
+  if (d.e_cores > 0) extra.push(`CPU: ${d.p_cores}P+${d.e_cores}E`);
+  if (d.avail_ram_mb > 0 && d.ram_mb > 0) extra.push(`RAM: ${fmtGB(d.avail_ram_mb)}/${fmtGB(d.ram_mb)} GB free`);
+  if (d.loaded) {
+    extra.push(`CPU_REPACK: ${d.cpu_repack ? 'ON' : 'OFF'}`);
+    extra.push(`SWA Compact: ${d.swa_compact ? 'ON' : 'OFF'}`);
+    if (d.n_batch) extra.push(`Batch: ${d.n_batch}/${d.n_ubatch || d.n_batch}`);
+  }
+  const baseTip = d.offload_detail || d.warning || '';
+  pill.title = [baseTip, extra.join(' · ')].filter(Boolean).join('\n');
+}
+
+function updateHwTelemetry(d) {
+  const el = document.getElementById('hw-telemetry');
+  if (!el || !d) return;
+  const chips = [];
+  const cpuLbl = (d.e_cores > 0)
+    ? `${d.p_cores || 0}P+${d.e_cores}E Cores`
+    : `${d.p_cores || 0} P-Cores`;
+  chips.push(`<span class="hw-chip">CPU: ${esc(cpuLbl)}${d.cpu_simd ? ' (' + esc(d.cpu_simd) + ')' : ''}</span>`);
+  if (d.ram_mb > 0) {
+    const freeStr = d.avail_ram_mb > 0 ? `${fmtGB(d.avail_ram_mb)}/` : '';
+    chips.push(`<span class="hw-chip">RAM: ${freeStr}${fmtGB(d.ram_mb)} GB${d.avail_ram_mb > 0 ? ' free' : ''}</span>`);
+  }
+  if (d.gpu_available && d.gpu_backend) {
+    const gcnt = (d.gpu_count > 1) ? `${d.gpu_count}x ` : '';
+    const vram = d.gpu_total_mb > 0 ? ` (${fmtGB(d.gpu_free_mb || 0)}/${fmtGB(d.gpu_total_mb)} GB)` : '';
+    chips.push(`<span class="hw-chip on">${esc(gcnt + d.gpu_backend)}${esc(vram)}</span>`);
+  }
+  if (d.loaded) {
+    const kvTxt = d.kv_q4 ? (d.auto_kv_q4 ? 'Q4_0 auto' : 'Q4_0') : 'Q8_0';
+    chips.push(`<span class="hw-chip ${d.auto_kv_q4 ? 'auto' : ''}">KV: ${esc(kvTxt)}</span>`);
+    chips.push(`<span class="hw-chip ${d.cpu_repack ? 'on' : ''}">CPU_REPACK: ${d.cpu_repack ? 'ON' : 'OFF'}</span>`);
+    chips.push(`<span class="hw-chip ${d.swa_compact ? 'on' : ''}">SWA Compact: ${d.swa_compact ? 'ON' : 'OFF'}</span>`);
+    if (d.n_batch) chips.push(`<span class="hw-chip">Batch: ${d.n_batch}/${d.n_ubatch || d.n_batch}</span>`);
+  }
+  el.innerHTML = chips.join('');
 }
 
 function updateVisionBadge(d) {
@@ -608,7 +651,7 @@ async function downloadCustomUrl() {
   const r = await fetch('/api/download_url', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: raw, mode: curMode, kv_q4: s.kv === 'q4', ctx: s.ctx })
+    body: JSON.stringify({ url: raw, mode: curMode, kv_mode: s.kv, kv_q4: s.kv === 'q4', ctx: s.ctx })
   }).then(x => x.json()).catch(() => ({ ok: false, message: 'Failed to start custom download.' }));
   document.getElementById('dl-status').textContent = r.message || '';
   if (r.ok) { urlInp.value = ''; pendingChatAssignId = activeChatId; }
@@ -618,7 +661,7 @@ async function applyLoadSettings() {
   if (isBusy || isGenerating) return;
   saveSettings();
   const s = getSettings();
-  const q = '?ctx=' + s.ctx + (s.kv === 'q4' ? '&kv_q4=1' : '');
+  const q = '?ctx=' + s.ctx + '&kv_mode=' + encodeURIComponent(s.kv) + (s.kv === 'q4' ? '&kv_q4=1' : '');
   const r = await fetch('/api/apply_load_settings' + q, { method: 'POST' }).then(x => x.json()).catch(() => ({ ok: false, message: 'Failed to reload model.' }));
   document.getElementById('apply-load-hint').textContent = r.message || '';
   document.getElementById('dl-status').textContent = r.message || '';
@@ -636,12 +679,16 @@ async function refreshInfo() {
   lastDlState = d.download || null;
   applyHw(d);
   updateGpuPill(d);
+  updateHwTelemetry(d);
   updateVisionBadge(d);
   updateModelBtn(d);
   updateVisionWarnBar();
 
   const ctxCur = document.getElementById('s-ctx-cur');
-  if (ctxCur) ctxCur.textContent = d.loaded ? `Active: ${d.n_ctx} tokens (${d.kv_q4 ? 'KV Q4_0' : 'KV Q8_0'})` : 'Active: —';
+  if (ctxCur) {
+    const kvLbl = d.kv_q4 ? (d.auto_kv_q4 ? 'KV Q4_0 auto' : 'KV Q4_0') : 'KV Q8_0';
+    ctxCur.textContent = d.loaded ? `Active: ${d.n_ctx} tokens (${kvLbl})` : 'Active: —';
+  }
 
   const db = document.getElementById('draft-badge');
   if (d.loaded) {

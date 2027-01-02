@@ -1,34 +1,37 @@
-# pcore-infer v4.0.0 — CUDA Release, Vision (`mtmd`), Partial MoE GPU Offload & Upgraded UI
+# pcore-infer v4.1.0 — Hardware Synergy Engine
 
-`pcore-infer v4.0.0` is a major release adding a prebuilt Windows CUDA package, multimodal Vision & file attachments, partial MoE GPU expert offloading, lossless speculative rejection sampling for `temperature > 0`, safe cancellable downloads, and a modular, upgraded web UI.
+`pcore-infer v4.1.0` deepens CPU, RAM, GPU, and Hybrid synergy across both the main `llama.cpp`-based runtime and the standalone zero-dependency `pcore-core v2.0` engine.
 
 ## What's Changed
 
-### Windows CUDA Release (`package-windows-cuda`)
-- Added an official **`pcore-infer-windows-x64-cuda.zip`** build (CUDA 12.4, `sm_75`/`sm_80`/`sm_86`/`sm_89`, `GGML_CUDA_NO_VMM=ON`) with `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` bundled alongside `pcore-infer.exe` and `pcore-core.exe`.
+### Dual Phase-Aware Threadpools (`src/cpu_topology.hpp`, `src/engine_core.hpp`, `src/main.cpp`)
+- **Real Linux P/E-Core Topology Detection:** Parses `/sys/devices/system/cpu/cpu*/topology/core_cpus_list` (fallback `thread_siblings_list`) and `/sys/devices/cpu_core/cpus` to detect exact physical cores and Intel Hybrid P/E-cores (sorted P-Cores first).
+- **Phase-Aware `ggml_threadpool` Switching:**
+  - `tp_batch_` uses **all physical P+E cores** during prompt prefill (`>= 16` new tokens) and Vision evaluation.
+  - `tp_decode_` pins **Decode & Speculative Verify** strictly to **P-Cores** (with `GGML_SCHED_PRIO_HIGH` on Windows and `poll=50` when CPU executes weights).
+  - `tp_draft_` is lazily resumed only when neural drafting runs and paused immediately on auto-pause or request exit.
+  - Process-wide affinity pinning is now macOS-only (QoS) so Windows/Linux `tp_batch_` can utilize E-Cores freely.
+- **Windows >64-Core Safety Guard:** Clears `cpumask` and disables `strict_cpu` when fewer than `n_threads` logical IDs fit inside the 64-bit mask so threads are never oversubscribed.
 
-### Vision & File Attachments (`mtmd`)
-- Integrated `llama.cpp`'s `mtmd` library (`PCORE_ENABLE_MTMD=ON`, `MTMD_VIDEO=OFF`, linked only to `pcore-infer`; standalone `pcore-core` and `pcore-core-test` remain zero-dependency).
-- Added verified 1-click Unsloth `mmproj-F16.gguf` Vision projector presets for **Gemma 4** (`E2B`, `E4B`, `26B-A4B`, `31B`) and **Qwen3.5** (`4B`, `9B`, `27B`), plus `--mmproj <path>` on the CLI and a header **`Vision ON` / `+ Vision`** control.
-- Attach images (`jpg`, `png`, `gif`, `bmp`, `webp` auto-converted via `<canvas>`) and text/code files (`<= 64 KB`) via the **`+`** button, **`Ctrl+V`** paste, or **Drag & Drop**.
-- Added OpenAI-style multimodal `content` array parsing (`text` + base64 `image_url`) to `POST /v1/chat/completions` (max 4 images/msg, 16 MB/image) powered by `nlohmann::json`.
+### `CPU_REPACK` Fix, Compact SWA KV & Smart Offload (`src/offload_plan.hpp`, `src/hardware_auto.hpp`, `src/engine_core.hpp`)
+- **CPU_REPACK + RAM Guard:** Fixed an upstream `llama.cpp` interaction where `use_mmap` downgraded `GPU_Host`/`CPU_REPACK` buffers back to plain CPU when `no_host == false`. When CPU-resident weights fit within 80% of free RAM, `pcore-infer` now sets `no_host = true` and `use_extra_bufts = true` to keep dense CPU layers and MoE experts in repacked SIMD buffers; when RAM is tight, it falls back safely to zero-copy `mmap`.
+- **Compact Sliding-Window KV (`cparams.swa_full = false`):** Stops `llama.cpp` from allocating full `n_ctx` KV buffers on SWA layers (Gemma 4, Gemma 3n, gpt-oss), aligning real VRAM usage with `estimate_kv_mb()`.
+- **Auto KV Q4_0 (`plan_hybrid_smart`):** Adds **`Auto (Smart)`** KV quantization (`kv_mode=auto`, default in the UI & CLI when `--kv-q4` is not passed). Upgrades KV to `Q4_0` automatically only when it allows full GPU offload or fits noticeably more GPU layers/MoE experts.
+- **Multi-GPU Reserve & Live RAM/SIMD Detection:** Refreshes `MemAvailable` dynamically, scales the VRAM safety reserve for multi-GPU setups (`+400 MB` per extra GPU), detects active CPU SIMD ISA (`ggml_cpu_has_*`), and reports `cpu_resident_mb`.
+- **Adaptive Batch/uBatch & Instant Abort:** Selects `2048/1024` for fast full-GPU loads (CUDA, Metal, or `>= 6 GB` free VRAM), `1024/512` for Hybrid, and `512/512` for CPU-only. Enables `n_seq_max = 1`, `no_perf = true`, `op_offload = true`, `offload_kqv`, and wires `abort_callback` for immediate cancellation mid-decode.
 
-### Performance & Engine Upgrades
-- **Partial MoE GPU Expert Offloading (`src/offload_plan.hpp`, `src/engine_core.hpp`):** After active attention, router, shared-expert, `output.weight`, and KV-cache tensors are placed on the GPU, remaining VRAM budget is filled with contiguous MoE expert layers (`blk.0..N.ffn_*_exps.weight`) before spilling remaining layers to pinned P-Cores.
-- **Lossless Speculative Rejection Sampling (`temperature > 0`):** Drafted tokens are now accepted with probability `p(g)` and resampled from the normalized residual distribution on rejection, preserving the exact target top-p distribution while keeping drafting active during non-greedy generation.
-- **Smart `mlock` (non-Apple):** Restricts `LLAMA_LOAD_MODE_MMAP_MLOCK` to partial/CPU loads with generous free RAM (`<= half available RAM` and `<= 12 GB`) to prevent memory pressure.
-- **TTFT Telemetry:** Added `ttft_ms` to `GenerationStats`, `pcore_stats` (streaming and non-streaming), and message stats in the UI.
+### Turbo `pcore-core v2.0` (`src/core/kernels.hpp`, `src/core/transformer.hpp`, `src/core/main_core.cpp`)
+- **FP16 KV-Cache:** Halves KV memory footprint and memory bandwidth using hardware-accelerated `fp32_to_fp16` / `vec_fp32_to_fp16` / `dot_f32_f16` / `axpy_f32_f16` (AVX2+FMA+F16C, ARM NEON, and exact IEEE 754 scalar fallback).
+- **Fused Operators:** Added `project_qkv()` (single thread barrier instead of 3) and `project_gate_up_silu()` (single barrier, register-fused SiLU, removes `hb2_` buffer and serial `std::exp` loop).
+- **SIMD `rmsnorm` & Prefetching:** Vectorized `rmsnorm` (AVX2/NEON) and added 2-block-ahead software prefetching in `dot_q4_0_rows` and `dot_q8_0_rows` (AVX2 & NEON). Remains 100% standalone with zero external dependencies.
 
-### Upgraded Modular Web UI & Safe Downloader
-- Extracted the frontend into [`web/index.html`](web/index.html), [`web/styles.css`](web/styles.css), and [`web/app.js`](web/app.js), embedded as byte-array literals via [`cmake/embed_web.cmake`](cmake/embed_web.cmake) (permanently eliminates MSVC `C2026` literal size limits).
-- Added a **live GPU/VRAM header pill** (layer count, MoE GPU expert count, estimated VRAM usage).
-- Added **Edit & Resend**, **Copy**, and **Regenerate** actions per message, plus sidebar **Search**, **Rename**, and **Export `.md`**.
-- Upgraded offline **Markdown** rendering (`h1`–`h6`, ordered/unordered lists, `hr`, blockquotes, GFM tables, safe links, code copy) and **offline Unicode math** (`$$`, `\[`, `$`, `\(`, skipping currency like `$100` and `$100–$200`).
-- Added a **Context Size** selector (`Auto`/`2048`–`32768`) with live **Apply & Reload Model**.
-- Replaced shell-based `curl` calls with direct argv-based process spawning (`CreateProcessA` on Windows, `fork`/`execvp` on POSIX), adding **Cancel Download** (retains `.part` for Resume) and **Custom Hugging Face GGUF URL** / `owner/repo/file.gguf` downloads.
+### Web UI Telemetry & CI Acceleration (`src/web_server.hpp`, `web/*`, `.github/workflows/release.yml`)
+- **3-Way KV-Cache Quant Selector:** `Auto (Smart)` (default) | `Q8_0 (Max Quality)` | `Q4_0 (Save VRAM)` with backward-compatible `localStorage` migration and `kv_mode` API support (`kv_q4=1/0` remains supported).
+- **Hardware & Efficiency Telemetry:** Added a live telemetry strip inside Settings (`CPU P+E + ISA`, free/total RAM, GPU count/VRAM, effective `KV` mode, `CPU_REPACK`, `SWA Compact`, `Batch/uBatch`) and enriched the header GPU pill tooltip.
+- **CUDA CI Caching:** Added `ggml-org/ccache-action@v1.2.28` + CMake compiler launchers to `package-windows-cuda` to accelerate future CUDA releases.
 
 ### Release Packages
-- **`pcore-infer-windows-x64-cuda.zip`**: Prebuilt Windows x64 **NVIDIA CUDA 12.4** build with runtime DLLs bundled (recommended for RTX GPUs).
+- **`pcore-infer-windows-x64-cuda.zip`**: Prebuilt Windows x64 **NVIDIA CUDA 12.4** build with runtime DLLs bundled (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`).
 - **`pcore-infer-windows-x64-vulkan.zip`**: Prebuilt Windows x64 **Vulkan GPU/iGPU** build (NVIDIA, AMD, Intel).
 - **`pcore-infer-windows-x64.zip`**: Prebuilt Windows x64 CPU-only build (`AVX2/FMA/F16C`).
 - **`pcore-infer-linux-x64.tar.gz`**: Prebuilt Linux x64 CPU-only build (`AVX2/FMA/F16C`).

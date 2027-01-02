@@ -194,6 +194,10 @@ button.send.stop:hover{background:#f85149}
 .seg button:disabled{opacity:.4;cursor:not-allowed}
 form .seg{height:40px;align-items:stretch}
 form .seg button{padding:0 9px}
+.hw-strip{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;padding:8px 10px;background:#0d1117;border:1px solid #30363d;border-radius:8px;font-size:11px;color:#8b949e}
+.hw-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;background:#161b22;border:1px solid #30363d;color:#c9d1d9;white-space:nowrap}
+.hw-chip.on{border-color:#238636;color:#7ee787}
+.hw-chip.auto{border-color:#1f6feb;color:#79c0ff}
 @media(max-width:900px){
   #sidebar{position:fixed;top:52px;bottom:0;left:0;z-index:20;box-shadow:0 0 24px rgba(0,0,0,.6)}
   #presets{grid-template-columns:1fr}

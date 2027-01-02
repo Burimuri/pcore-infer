@@ -181,12 +181,19 @@ jobs:
           Add-Content $env:GITHUB_PATH "$cudaDir\bin"
           Add-Content $env:GITHUB_ENV "CUDA_PATH=$cudaDir"
           Add-Content $env:GITHUB_ENV "CUDA_PATH_V12_4=$cudaDir"
+      - uses: ggml-org/ccache-action@v1.2.28
+        with:
+          key: release-windows-2022-cuda-12.4
+          max-size: "1G"
       - name: Configure and build CUDA GPU release
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
           if errorlevel 1 exit /b 1
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache ^
             -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=ON ^
             -DGGML_CUDA_NO_VMM=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
             -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real" ^
@@ -306,7 +313,7 @@ jobs:
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           if [[ -f ../RELEASE_NOTES.md ]]; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "pcore-infer $RELEASE_TAG – CUDA Release, Vision (mtmd), Partial MoE GPU & Upgraded UI" \
+              --title "pcore-infer $RELEASE_TAG – Hardware Synergy Engine (Dual P+E Threadpools, CPU_REPACK, Compact SWA KV & Turbo pcore-core)" \
               --notes-file ../RELEASE_NOTES.md \
               *.zip *.tar.gz SHA256SUMS.txt
           else
@@ -316,7 +323,7 @@ jobs:
               NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 CUDA, Windows x64 Vulkan GPU, Windows x64 CPU (AVX2/FMA/F16C), and Linux x64 CPU packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
             fi
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "pcore-infer $RELEASE_TAG – CUDA Release, Vision (mtmd), Partial MoE GPU & Upgraded UI" \
+              --title "pcore-infer $RELEASE_TAG – Hardware Synergy Engine (Dual P+E Threadpools, CPU_REPACK, Compact SWA KV & Turbo pcore-core)" \
               --notes "$NOTES" \
               *.zip *.tar.gz SHA256SUMS.txt
           fi

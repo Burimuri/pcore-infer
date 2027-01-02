@@ -38,6 +38,7 @@ struct OffloadPlan {
     int ngl_main = 0;
     int ngl_draft = 0;
     bool moe_cpu_override = false;
+    int moe_cpu_start_layer = 0;
     bool skip_neural_draft = false;
     bool shared_kv_aligned = false;
     uint64_t kv_main_mb = 0;
@@ -218,6 +219,18 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
         if (rem >= other_mb) {
             plan.ngl_main = 999;
             plan.main_gpu_mb = used_layers_mb + other_mb;
+            if (plan.moe_cpu_override && main.expert_bytes > 0 && main.n_layer > 1) {
+                const uint64_t rem_exp = rem - other_mb;
+                const uint64_t per_exp_mb = (std::max)(
+                    uint64_t{1},
+                    bytes_to_mib_ceil(main.expert_bytes / static_cast<uint64_t>(main.n_layer)));
+                const uint64_t max_gpu_exp = static_cast<uint64_t>(main.n_layer - 1);
+                const uint64_t gpu_exp = (std::min)(max_gpu_exp, rem_exp / per_exp_mb);
+                if (gpu_exp > 0) {
+                    plan.moe_cpu_start_layer = static_cast<int>(gpu_exp);
+                    plan.main_gpu_mb += gpu_exp * per_exp_mb;
+                }
+            }
         } else {
             plan.ngl_main = main.n_layer;
             plan.main_gpu_mb = used_layers_mb;
@@ -250,7 +263,12 @@ inline OffloadPlan plan_hybrid(uint64_t free_mb,
                      : (plan.skip_neural_draft ? ", N-gram drafting (keeping active MoE layers on GPU)" : ", draft on CPU");
     }
     if (plan.moe_cpu_override) {
-        plan.detail += ", MoE experts on CPU";
+        if (plan.moe_cpu_start_layer > 0) {
+            plan.detail += ", MoE experts " + std::to_string(plan.moe_cpu_start_layer)
+                        + "/" + std::to_string(main.n_layer) + " on GPU";
+        } else {
+            plan.detail += ", MoE experts on CPU";
+        }
     }
     if (plan.shared_kv_aligned) {
         plan.detail += ", shared-KV aligned";

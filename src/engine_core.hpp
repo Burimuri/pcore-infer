@@ -4,6 +4,10 @@
 #include "chat.h"
 #include "hardware_auto.hpp"
 #include "zero_draft.hpp"
+#ifdef PCORE_ENABLE_MTMD
+#include "mtmd.h"
+#include "mtmd-helper.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +20,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string>
@@ -26,6 +31,11 @@ namespace pcore {
 struct ChatMessage {
     std::string role;
     std::string content;
+    std::vector<std::vector<uint8_t>> images;
+
+    ChatMessage() = default;
+    ChatMessage(std::string r, std::string c, std::vector<std::vector<uint8_t>> imgs = {})
+        : role(std::move(r)), content(std::move(c)), images(std::move(imgs)) {}
 };
 
 enum class DraftMode {
@@ -103,6 +113,7 @@ inline void apply_quality(GenerationConfig& cfg, QualityPreset q) {
 struct GenerationStats {
     int tokens_generated = 0;
     double elapsed_sec = 0.0;
+    double ttft_ms = 0.0;
     double tok_per_sec = 0.0;
     int ram_passes = 0;
     int draft_proposed = 0;
@@ -134,12 +145,14 @@ public:
               int ctx_override = 0,
               bool enable_draft = true,
               bool kv_q4 = false,
-              bool allow_auto_skip_draft = true)
+              bool allow_auto_skip_draft = true,
+              const std::string& mmproj_path = "")
     {
         std::lock_guard<std::mutex> lock(mu_);
         unload_unlocked();
         last_main_ = main_path;
         last_draft_ = draft_path;
+        last_mmproj_ = mmproj_path;
         last_ctx_override_ = ctx_override;
         last_enable_draft_ = enable_draft;
         last_kv_q4_ = kv_q4;
@@ -170,21 +183,44 @@ public:
             std::cerr << "[pcore] " << planned.warning << "\n";
         }
 
+        uint64_t main_file_mb = 0;
+        {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(main_path, ec);
+            if (!ec) main_file_mb = static_cast<uint64_t>(sz) / (1024ULL * 1024ULL);
+        }
+
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = planned.recommended_ngl_main;
 #if defined(__APPLE__)
         // Unified Memory on Apple Silicon: mmap is zero-copy; mlock risks memory pressure/swap.
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 #else
-        mparams.load_mode = (planned.avail_ram_mb > 12000) ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
+        const bool safe_mlock = (planned.recommended_ngl_main < 999) &&
+                                (planned.avail_ram_mb > 12000) &&
+                                (main_file_mb > 0) &&
+                                (main_file_mb <= planned.avail_ram_mb / 2) &&
+                                (main_file_mb <= 12288);
+        mparams.load_mode = safe_mlock ? LLAMA_LOAD_MODE_MMAP_MLOCK : LLAMA_LOAD_MODE_MMAP;
 #endif
 
-        static llama_model_tensor_buft_override moe_overrides[] = {
-            { "blk\\..*\\.ffn_.*_exps\\.weight", ggml_backend_cpu_buffer_type() },
-            { nullptr, nullptr }
-        };
+        std::vector<std::string> moe_patterns;
+        std::vector<llama_model_tensor_buft_override> moe_overrides;
         if (planned.use_moe_cpu_override) {
-            mparams.tensor_buft_overrides = moe_overrides;
+            if (planned.moe_gpu_expert_layers > 0 && planned.n_layer > planned.moe_gpu_expert_layers) {
+                moe_patterns.reserve(static_cast<size_t>(planned.n_layer - planned.moe_gpu_expert_layers));
+                for (int i = planned.moe_gpu_expert_layers; i < planned.n_layer; ++i) {
+                    moe_patterns.push_back("^blk\\." + std::to_string(i) + "\\.ffn_.*_exps\\.weight$");
+                }
+            } else {
+                moe_patterns.push_back("blk\\..*\\.ffn_.*_exps\\.weight");
+            }
+            moe_overrides.reserve(moe_patterns.size() + 1);
+            for (const auto& pat : moe_patterns) {
+                moe_overrides.push_back({ pat.c_str(), ggml_backend_cpu_buffer_type() });
+            }
+            moe_overrides.push_back({ nullptr, nullptr });
+            mparams.tensor_buft_overrides = moe_overrides.data();
         }
 
         model_main_ = llama_model_load_from_file(main_path.c_str(), mparams);
@@ -254,6 +290,33 @@ public:
             }
         }
 
+#ifdef PCORE_ENABLE_MTMD
+        if (!mmproj_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(mmproj_path, ec) && std::filesystem::is_regular_file(mmproj_path, ec)) {
+                mtmd_context_params mp = mtmd_context_params_default();
+                mp.use_gpu = (planned.compute_mode != ComputeMode::CPU_ONLY);
+                mp.n_threads = planned.p_cores;
+                mp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                mp.warmup = false;
+                mtmd_ctx_ = mtmd_init_from_file(mmproj_path.c_str(), model_main_, mp);
+                if (mtmd_ctx_) {
+                    if (mtmd_support_vision(mtmd_ctx_)) {
+                        mmproj_name_ = std::filesystem::path(mmproj_path).filename().string();
+                        std::cerr << "[pcore] Vision projector loaded: " << mmproj_name_
+                                  << (mp.use_gpu ? " (GPU)" : " (CPU)") << "\n";
+                    } else {
+                        std::cerr << "[pcore] WARNING: mmproj does not support vision: " << mmproj_path << "\n";
+                        mtmd_free(mtmd_ctx_);
+                        mtmd_ctx_ = nullptr;
+                    }
+                } else {
+                    std::cerr << "[pcore] WARNING: Failed to initialize vision projector: " << mmproj_path << "\n";
+                }
+            }
+        }
+#endif
+
         bool think_cap = false;
         std::string t_start;
         std::string t_end;
@@ -315,6 +378,7 @@ public:
     bool reload(const HardwareProfile& hw) {
         std::string main_p;
         std::string draft_p;
+        std::string mmproj_p;
         int ctx_ov = 0;
         bool en_draft = true;
         bool kv_q4 = false;
@@ -324,12 +388,36 @@ public:
             if (last_main_.empty()) return false;
             main_p = last_main_;
             draft_p = last_draft_;
+            mmproj_p = last_mmproj_;
             ctx_ov = last_ctx_override_;
             en_draft = last_enable_draft_;
             kv_q4 = last_kv_q4_;
             auto_skip = last_allow_auto_skip_draft_;
         }
-        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4, auto_skip);
+        return load(main_p, draft_p, hw, ctx_ov, en_draft, kv_q4, auto_skip, mmproj_p);
+    }
+
+    bool reload_with_options(const HardwareProfile& hw,
+                             int ctx_override,
+                             bool kv_q4,
+                             const std::string& mmproj_override) {
+        std::string main_p;
+        std::string draft_p;
+        std::string mmproj_p;
+        int eff_ctx = 0;
+        bool en_draft = true;
+        bool auto_skip = true;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (last_main_.empty()) return false;
+            main_p = last_main_;
+            draft_p = last_draft_;
+            mmproj_p = mmproj_override.empty() ? last_mmproj_ : mmproj_override;
+            eff_ctx = (ctx_override >= 0) ? ctx_override : last_ctx_override_;
+            en_draft = last_enable_draft_;
+            auto_skip = last_allow_auto_skip_draft_;
+        }
+        return load(main_p, draft_p, hw, eff_ctx, en_draft, kv_q4, auto_skip, mmproj_p);
     }
 
     void unload() {
@@ -357,6 +445,26 @@ public:
     bool is_kv_q4() const {
         std::lock_guard<std::mutex> lock(mu_);
         return kv_q4_;
+    }
+    int n_ctx() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return n_ctx_;
+    }
+    bool has_vision() const {
+        std::lock_guard<std::mutex> lock(mu_);
+#ifdef PCORE_ENABLE_MTMD
+        return mtmd_ctx_ != nullptr;
+#else
+        return false;
+#endif
+    }
+    std::string mmproj_name() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return mmproj_name_;
+    }
+    std::string last_mmproj_path() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return last_mmproj_;
     }
     bool supports_thinking_toggle() const {
         return think_capable_.load(std::memory_order_relaxed);
@@ -411,6 +519,7 @@ public:
     {
         std::lock_guard<std::mutex> lock(mu_);
         cancel_requested_.store(false, std::memory_order_relaxed);
+        const auto t_req_start = std::chrono::high_resolution_clock::now();
         GenerationStats stats;
         if (!ctx_main_ || messages.empty() || cfg.max_tokens <= 0) return stats;
 
@@ -419,73 +528,193 @@ public:
                    (cfg.cancel_flag && cfg.cancel_flag->load(std::memory_order_relaxed));
         };
 
+        size_t total_images = 0;
+        for (const auto& m : messages) total_images += m.images.size();
+        const bool has_vision_turn = (total_images > 0);
+
         const bool use_sampling = (cfg.temperature > 0.01f);
-        const bool allow_ngram = !use_sampling && use_draft_ && (cfg.draft_mode != DraftMode::Off);
+        const bool allow_ngram = !has_vision_turn && use_draft_ && (cfg.draft_mode != DraftMode::Off);
         const bool allow_neural_cfg = allow_ngram && ctx_draft_ != nullptr &&
             (cfg.draft_mode == DraftMode::Auto || cfg.draft_mode == DraftMode::Neural);
         const bool allow_auto_gate = (cfg.draft_mode == DraftMode::Auto);
 
-        std::string formatted = format_chat(messages, cfg.raw_mode, cfg.disable_thinking);
-        std::vector<llama_token> tokens(formatted.size() + 64);
-        int n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
-                                      tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
-        if (n_prompt < 0) {
-            tokens.resize(static_cast<size_t>(-n_prompt));
-            n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
-                                      tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
-        }
-        if (n_prompt <= 0) return stats;
-        tokens.resize(static_cast<size_t>(n_prompt));
-        bool force_reset_cache = false;
-        if (n_prompt >= n_ctx_ - 32 && n_ctx_ > 192) {
-            const int keep = std::min(128, n_ctx_ / 4);
-            const int tail = std::max(64, n_ctx_ - keep - 64);
-            if (keep + tail < n_prompt) {
-                std::vector<llama_token> truncated;
-                truncated.reserve(static_cast<size_t>(keep + tail));
-                truncated.insert(truncated.end(), tokens.begin(), tokens.begin() + keep);
-                truncated.insert(truncated.end(), tokens.end() - tail, tokens.end());
-                tokens = std::move(truncated);
-                n_prompt = static_cast<int>(tokens.size());
-                force_reset_cache = true;
-            }
-        }
-        if (n_prompt >= n_ctx_ - 32) return stats;
-        stats.prompt_tokens = n_prompt;
+        std::vector<llama_token> history;
+        float* first_logits = nullptr;
+        int n_past_main = 0;
 
-        // 1. Prefix caching: find common prefix with KV cache
-        int common_len = 0;
-        if (force_reset_cache) {
+        if (has_vision_turn) {
+#ifdef PCORE_ENABLE_MTMD
+            if (!mtmd_ctx_) return stats;
             clear_cache_unlocked();
-        } else {
-            int max_cmp = std::min(static_cast<int>(cached_tokens_.size()), n_prompt - 1);
-            while (common_len < max_cmp && cached_tokens_[common_len] == tokens[common_len]) {
-                common_len++;
-            }
-            if ((common_len < static_cast<int>(cached_tokens_.size()) &&
-                 !llama_memory_seq_rm(llama_get_memory(ctx_main_), 0, common_len, -1)) ||
-                (ctx_draft_ && n_past_draft_ > common_len &&
-                 !llama_memory_seq_rm(llama_get_memory(ctx_draft_), 0, common_len, -1))) {
-                clear_cache_unlocked();
-                common_len = 0;
-            }
-        }
-        n_past_draft_ = std::min(n_past_draft_, common_len);
-        stats.cached_prefix_tokens = common_len;
 
-        auto& history = tokens;
-        history.reserve(n_prompt + std::min(cfg.max_tokens, std::max(64, n_ctx_ - n_prompt)));
-        if (allow_ngram) {
-            if (static_cast<size_t>(common_len) < observed_tokens_) {
-                zero_drafter_.clear();
-                observed_tokens_ = 0;
+            std::vector<ChatMessage> mtmd_msgs;
+            mtmd_msgs.reserve(messages.size());
+            using BitmapPtr = std::unique_ptr<mtmd_bitmap, decltype(&mtmd_bitmap_free)>;
+            std::vector<BitmapPtr> bitmaps;
+            bitmaps.reserve(total_images);
+            const std::string marker = mtmd_default_marker();
+
+            for (const auto& m : messages) {
+                ChatMessage cm;
+                cm.role = m.role;
+                if (!m.images.empty()) {
+                    for (const auto& img : m.images) {
+                        if (img.empty()) continue;
+                        auto w = mtmd_helper_bitmap_init_from_buf(
+                            mtmd_ctx_, img.data(), img.size(), false, mtmd_helper_init_opt_default());
+                        if (!w.bitmap) {
+                            std::cerr << "[pcore] WARNING: Failed to decode attached image (" << img.size() << " bytes).\n";
+                            return stats;
+                        }
+                        bitmaps.emplace_back(w.bitmap, &mtmd_bitmap_free);
+                        cm.content += marker;
+                        cm.content += '\n';
+                    }
+                }
+                cm.content += m.content;
+                mtmd_msgs.push_back(std::move(cm));
             }
-            const size_t start_n = std::max<size_t>(3, observed_tokens_ + 1);
-            for (size_t n = start_n; n <= history.size(); ++n) {
-                zero_drafter_.observe(std::span<const llama_token>(history).first(n));
+            if (bitmaps.empty()) return stats;
+
+            std::vector<const mtmd_bitmap*> bitmap_ptrs;
+            bitmap_ptrs.reserve(bitmaps.size());
+            for (const auto& bp : bitmaps) bitmap_ptrs.push_back(bp.get());
+
+            const std::string formatted = format_chat(mtmd_msgs, cfg.raw_mode, cfg.disable_thinking);
+            std::unique_ptr<mtmd_input_chunks, decltype(&mtmd_input_chunks_free)> chunks(
+                mtmd_input_chunks_init(), &mtmd_input_chunks_free);
+            if (!chunks) return stats;
+
+            mtmd_input_text txt{};
+            txt.text = formatted.c_str();
+            txt.text_len = formatted.size();
+            txt.add_special = true;
+            txt.parse_special = true;
+
+            const int32_t tok_rc = mtmd_tokenize(
+                mtmd_ctx_, chunks.get(), &txt, bitmap_ptrs.data(), bitmap_ptrs.size());
+            if (tok_rc != 0) {
+                std::cerr << "[pcore] WARNING: mtmd_tokenize failed (" << tok_rc << ").\n";
+                return stats;
             }
-            observed_tokens_ = history.size();
+            const llama_pos n_pos = mtmd_helper_get_n_pos(chunks.get());
+            const size_t n_tok = mtmd_helper_get_n_tokens(chunks.get());
+            if (n_pos <= 0 || n_pos >= n_ctx_ - 32) {
+                std::cerr << "[pcore] WARNING: Vision prompt exceeds context (" << n_pos << "/" << n_ctx_ << ").\n";
+                return stats;
+            }
+            if (is_cancelled()) {
+                clear_cache_unlocked();
+                stats.cancelled = true;
+                stats.neural_auto_paused = auto_neural_paused_;
+                return stats;
+            }
+
+            llama_pos new_n_past = 0;
+            const int32_t eval_rc = mtmd_helper_eval_chunks(
+                mtmd_ctx_, ctx_main_, chunks.get(), 0, 0, n_batch_, true, &new_n_past);
+            if (eval_rc != 0) {
+                std::cerr << "[pcore] WARNING: mtmd_helper_eval_chunks failed (" << eval_rc << ").\n";
+                clear_cache_unlocked();
+                return stats;
+            }
+            stats.prompt_tokens = static_cast<int>(n_tok);
+            stats.cached_prefix_tokens = 0;
+            n_past_main = static_cast<int>(new_n_past);
+            first_logits = llama_get_logits_ith(ctx_main_, -1);
+            if (!first_logits) {
+                clear_cache_unlocked();
+                return stats;
+            }
+            history.reserve(static_cast<size_t>(std::min(cfg.max_tokens, std::max(64, n_ctx_ - n_past_main))));
+#else
+            return stats;
+#endif
+        } else {
+            std::string formatted = format_chat(messages, cfg.raw_mode, cfg.disable_thinking);
+            std::vector<llama_token> tokens(formatted.size() + 64);
+            int n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
+                                          tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
+            if (n_prompt < 0) {
+                tokens.resize(static_cast<size_t>(-n_prompt));
+                n_prompt = llama_tokenize(vocab_main_, formatted.c_str(), static_cast<int32_t>(formatted.size()),
+                                          tokens.data(), static_cast<int32_t>(tokens.size()), true, true);
+            }
+            if (n_prompt <= 0) return stats;
+            tokens.resize(static_cast<size_t>(n_prompt));
+            bool force_reset_cache = false;
+            if (n_prompt >= n_ctx_ - 32 && n_ctx_ > 192) {
+                const int keep = std::min(128, n_ctx_ / 4);
+                const int tail = std::max(64, n_ctx_ - keep - 64);
+                if (keep + tail < n_prompt) {
+                    std::vector<llama_token> truncated;
+                    truncated.reserve(static_cast<size_t>(keep + tail));
+                    truncated.insert(truncated.end(), tokens.begin(), tokens.begin() + keep);
+                    truncated.insert(truncated.end(), tokens.end() - tail, tokens.end());
+                    tokens = std::move(truncated);
+                    n_prompt = static_cast<int>(tokens.size());
+                    force_reset_cache = true;
+                }
+            }
+            if (n_prompt >= n_ctx_ - 32) return stats;
+            stats.prompt_tokens = n_prompt;
+
+            // 1. Prefix caching: find common prefix with KV cache
+            int common_len = 0;
+            if (force_reset_cache) {
+                clear_cache_unlocked();
+            } else {
+                int max_cmp = std::min(static_cast<int>(cached_tokens_.size()), n_prompt - 1);
+                while (common_len < max_cmp && cached_tokens_[common_len] == tokens[common_len]) {
+                    common_len++;
+                }
+                if ((common_len < static_cast<int>(cached_tokens_.size()) &&
+                     !llama_memory_seq_rm(llama_get_memory(ctx_main_), 0, common_len, -1)) ||
+                    (ctx_draft_ && n_past_draft_ > common_len &&
+                     !llama_memory_seq_rm(llama_get_memory(ctx_draft_), 0, common_len, -1))) {
+                    clear_cache_unlocked();
+                    common_len = 0;
+                }
+            }
+            n_past_draft_ = std::min(n_past_draft_, common_len);
+            stats.cached_prefix_tokens = common_len;
+
+            history = std::move(tokens);
+            history.reserve(n_prompt + std::min(cfg.max_tokens, std::max(64, n_ctx_ - n_prompt)));
+            if (allow_ngram) {
+                if (static_cast<size_t>(common_len) < observed_tokens_) {
+                    zero_drafter_.clear();
+                    observed_tokens_ = 0;
+                }
+                const size_t start_n = std::max<size_t>(3, observed_tokens_ + 1);
+                for (size_t n = start_n; n <= history.size(); ++n) {
+                    zero_drafter_.observe(std::span<const llama_token>(history).first(n));
+                }
+                observed_tokens_ = history.size();
+            }
+
+            // 2. Chunked prefill only for new tokens starting at common_len
+            for (int pos = common_len; pos < n_prompt; pos += n_batch_) {
+                if (is_cancelled()) {
+                    clear_cache_unlocked();
+                    stats.cancelled = true;
+                    stats.neural_auto_paused = auto_neural_paused_;
+                    return stats;
+                }
+                int chunk = std::min(n_batch_, n_prompt - pos);
+                batch_main_.n_tokens = 0;
+                for (int i = 0; i < chunk; ++i) {
+                    batch_add(batch_main_, history[pos + i], pos + i, (pos + i == n_prompt - 1));
+                }
+                if (llama_decode(ctx_main_, batch_main_) != 0) {
+                    clear_cache_unlocked();
+                    return stats;
+                }
+            }
+            n_past_main = n_prompt;
+            first_logits = llama_get_logits_ith(ctx_main_, batch_main_.n_tokens - 1);
         }
+
         std::string stop_tail;
         bool hit_stop = false;
         size_t max_stop_len = 0;
@@ -526,32 +755,11 @@ public:
             ++stats.tokens_generated;
         };
 
-        // 2. Chunked prefill only for new tokens starting at common_len
-        for (int pos = common_len; pos < n_prompt; pos += n_batch_) {
-            if (is_cancelled()) {
-                clear_cache_unlocked();
-                stats.cancelled = true;
-                stats.neural_auto_paused = auto_neural_paused_;
-                return stats;
-            }
-            int chunk = std::min(n_batch_, n_prompt - pos);
-            batch_main_.n_tokens = 0;
-            for (int i = 0; i < chunk; ++i) {
-                batch_add(batch_main_, tokens[pos + i], pos + i, (pos + i == n_prompt - 1));
-            }
-            if (llama_decode(ctx_main_, batch_main_) != 0) {
-                clear_cache_unlocked();
-                return stats;
-            }
-        }
-
-        float* first_logits = llama_get_logits_ith(ctx_main_, batch_main_.n_tokens - 1);
         llama_token current_tok = use_sampling
             ? sample_top_p(first_logits, history, cfg.temperature, cfg.top_p, cfg.repeat_penalty)
             : greedy(first_logits);
         std::vector<llama_token> guessed;
 
-        int n_past_main = n_prompt;
         int adaptive_k = 6;
         const bool huge_vocab = (n_vocab_ >= 128000);
         int ngram_max_k = (allow_auto_gate && huge_vocab) ? 8 : 16;
@@ -560,6 +768,7 @@ public:
         int ngram_win_hits = 0;
         float dyn_conf = cfg.conf_threshold;
         auto t0 = std::chrono::high_resolution_clock::now();
+        stats.ttft_ms = std::chrono::duration<double, std::milli>(t0 - t_req_start).count();
 
         // 3. Generation loop (2-stage drafting with smart auto-gating + context shifting)
         while (stats.tokens_generated < cfg.max_tokens) {
@@ -652,8 +861,33 @@ public:
             int accepted = 0;
             llama_token next_tok = 0;
             if (use_sampling) {
-                next_tok = sample_top_p(llama_get_logits_ith(ctx_main_, 0), history,
-                                        cfg.temperature, cfg.top_p, cfg.repeat_penalty);
+                for (size_t i = 0; ; ++i) {
+                    float* row = llama_get_logits_ith(ctx_main_, static_cast<int32_t>(i));
+                    if (i >= guessed.size()) {
+                        next_tok = sample_top_p(row, history, cfg.temperature, cfg.top_p, cfg.repeat_penalty);
+                        break;
+                    }
+                    const llama_token g = guessed[i];
+                    if (llama_vocab_is_eog(vocab_main_, g)) {
+                        next_tok = sample_top_p(row, history, cfg.temperature, cfg.top_p, cfg.repeat_penalty);
+                        break;
+                    }
+                    bool accept = false;
+                    const llama_token sampled = verify_or_sample_top_p(
+                        row, history, cfg.temperature, cfg.top_p, cfg.repeat_penalty, g, accept);
+                    if (accept) {
+                        accepted++;
+                        stats.draft_hits++;
+                        emit(g);
+                        if (hit_stop || stats.tokens_generated >= cfg.max_tokens) {
+                            next_tok = g;
+                            break;
+                        }
+                    } else {
+                        next_tok = sampled;
+                        break;
+                    }
+                }
             } else {
                 next_tok = greedy_penalized(llama_get_logits_ith(ctx_main_, 0), history, cfg.repeat_penalty);
                 for (size_t i = 0; i < guessed.size(); ++i) {
@@ -725,10 +959,14 @@ public:
             current_tok = next_tok;
         }
 
-        // Preserve KV cache state for the next chat turn (including after cancellation)
-        history.resize(static_cast<size_t>(n_past_main));
-        cached_tokens_ = std::move(history);
-        if (allow_ngram) observed_tokens_ = cached_tokens_.size();
+        // Preserve KV cache state for the next text chat turn (vision turns reset cache cleanly)
+        if (has_vision_turn) {
+            clear_cache_unlocked();
+        } else {
+            history.resize(static_cast<size_t>(n_past_main));
+            cached_tokens_ = std::move(history);
+            if (allow_ngram) observed_tokens_ = cached_tokens_.size();
+        }
 
         auto t1 = std::chrono::high_resolution_clock::now();
         stats.elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
@@ -790,6 +1028,10 @@ private:
     void unload_unlocked() {
         if (batch_main_.token) { llama_batch_free(batch_main_); batch_main_ = {}; }
         if (batch_draft_.token) { llama_batch_free(batch_draft_); batch_draft_ = {}; }
+#ifdef PCORE_ENABLE_MTMD
+        if (mtmd_ctx_) { mtmd_free(mtmd_ctx_); mtmd_ctx_ = nullptr; }
+#endif
+        mmproj_name_.clear();
         if (ctx_draft_) { llama_free(ctx_draft_); ctx_draft_ = nullptr; }
         if (model_draft_) { llama_model_free(model_draft_); model_draft_ = nullptr; }
         if (ctx_main_) { llama_free(ctx_main_); ctx_main_ = nullptr; }
@@ -966,11 +1208,12 @@ private:
         return greedy(logits);
     }
 
-    llama_token sample_top_p(float* logits,
-                             std::span<const llama_token> history,
-                             float temp,
-                             float top_p,
-                             float repeat_penalty) const {
+    size_t prepare_top_p_distribution(float* logits,
+                                      std::span<const llama_token> history,
+                                      float temp,
+                                      float top_p,
+                                      float repeat_penalty,
+                                      llama_token& best_id_out) const {
         if (repeat_penalty > 1.0f) {
             for (llama_token id : history.last(std::min<size_t>(64, history.size()))) {
                 if (id >= 0 && id < n_vocab_) {
@@ -978,8 +1221,6 @@ private:
                 }
             }
         }
-        if (temp <= 0.01f) return greedy(logits);
-
         float max_val = logits[0];
         llama_token best_id = 0;
         for (int32_t i = 1; i < n_vocab_; ++i) {
@@ -988,6 +1229,8 @@ private:
                 best_id = i;
             }
         }
+        best_id_out = best_id;
+        if (temp <= 0.01f) return 0;
 
         const float cutoff = max_val - 12.0f * temp;
         sample_cands_.clear();
@@ -996,7 +1239,7 @@ private:
                 sample_cands_.push_back({logits[i], i});
             }
         }
-        if (sample_cands_.empty()) return best_id;
+        if (sample_cands_.empty()) return 0;
 
         auto cmp = [](const auto& a, const auto& b) { return a.first > b.first; };
         if (sample_cands_.size() > 128) {
@@ -1014,7 +1257,7 @@ private:
             sample_probs_[i] = p;
             total += p;
         }
-        if (total <= 0.0) return best_id;
+        if (total <= 0.0) return 0;
 
         const double target_mass = static_cast<double>(std::clamp(top_p, 0.05f, 1.0f)) * total;
         size_t keep = 0;
@@ -1029,9 +1272,24 @@ private:
         if (keep == 0) keep = 1;
         if (keep > sample_probs_.size()) keep = sample_probs_.size();
 
-        double cum_sum = 0.0;
-        for (size_t i = 0; i < keep; ++i) cum_sum += sample_probs_[i];
-        std::uniform_real_distribution<double> dist(0.0, cum_sum);
+        double kept_sum = 0.0;
+        for (size_t i = 0; i < keep; ++i) kept_sum += sample_probs_[i];
+        if (kept_sum <= 0.0) return 0;
+        const double inv_sum = 1.0 / kept_sum;
+        for (size_t i = 0; i < keep; ++i) sample_probs_[i] *= inv_sum;
+        return keep;
+    }
+
+    llama_token sample_top_p(float* logits,
+                             std::span<const llama_token> history,
+                             float temp,
+                             float top_p,
+                             float repeat_penalty) const {
+        llama_token best_id = 0;
+        const size_t keep = prepare_top_p_distribution(logits, history, temp, top_p, repeat_penalty, best_id);
+        if (keep == 0) return best_id;
+
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
         double r = dist(rng_);
         double acc = 0.0;
         for (size_t i = 0; i < keep; ++i) {
@@ -1039,6 +1297,55 @@ private:
             if (r <= acc) return sample_cands_[i].second;
         }
         return sample_cands_[keep - 1].second;
+    }
+
+    // Exact speculative rejection sampling for a deterministic (greedy/n-gram) draft token g.
+    // Accepts with probability p(g), otherwise resamples from p(x) normalized without g.
+    llama_token verify_or_sample_top_p(float* logits,
+                                       std::span<const llama_token> history,
+                                       float temp,
+                                       float top_p,
+                                       float repeat_penalty,
+                                       llama_token guessed_tok,
+                                       bool& accepted_out) const {
+        llama_token best_id = 0;
+        const size_t keep = prepare_top_p_distribution(logits, history, temp, top_p, repeat_penalty, best_id);
+        if (keep == 0) {
+            accepted_out = (guessed_tok == best_id);
+            return best_id;
+        }
+
+        double p_guess = 0.0;
+        size_t guess_idx = keep;
+        for (size_t i = 0; i < keep; ++i) {
+            if (sample_cands_[i].second == guessed_tok) {
+                p_guess = sample_probs_[i];
+                guess_idx = i;
+                break;
+            }
+        }
+
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        if (p_guess >= 1.0 - 1e-12 || (p_guess > 0.0 && dist(rng_) < p_guess)) {
+            accepted_out = true;
+            return guessed_tok;
+        }
+
+        accepted_out = false;
+        const double rem_mass = 1.0 - p_guess;
+        if (rem_mass <= 1e-12) {
+            return best_id;
+        }
+        double r = dist(rng_) * rem_mass;
+        double acc = 0.0;
+        llama_token fallback = best_id;
+        for (size_t i = 0; i < keep; ++i) {
+            if (i == guess_idx) continue;
+            fallback = sample_cands_[i].second;
+            acc += sample_probs_[i];
+            if (r <= acc) return sample_cands_[i].second;
+        }
+        return fallback;
     }
 
     SampleResult sample_conf(const float* src) const {
@@ -1084,15 +1391,20 @@ private:
     std::string last_error_;
     std::string last_main_;
     std::string last_draft_;
+    std::string last_mmproj_;
     int last_ctx_override_ = 0;
     bool last_enable_draft_ = true;
     bool last_kv_q4_ = false;
     bool last_allow_auto_skip_draft_ = true;
     std::string model_name_;
+    std::string mmproj_name_;
     llama_model* model_main_ = nullptr;
     llama_context* ctx_main_ = nullptr;
     llama_model* model_draft_ = nullptr;
     llama_context* ctx_draft_ = nullptr;
+#ifdef PCORE_ENABLE_MTMD
+    mtmd_context* mtmd_ctx_ = nullptr;
+#endif
     const llama_vocab* vocab_main_ = nullptr;
     const llama_vocab* vocab_draft_ = nullptr;
     llama_batch batch_main_{};

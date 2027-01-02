@@ -7,22 +7,23 @@
 
 Local LLM chat for GGUF models in C++20. **`pcore-infer`** provides a browser chat UI, a CLI, and an OpenAI-style streaming API built on top of `llama.cpp` + `llama-common`. **`pcore-core`** is a separate, zero-dependency CPU inference engine with its own GGUF loader, tokenizer, and transformer implementation. The browser chat does **not** use `pcore-core`.
 
-## Highlights (`v3.7.0`)
+## Highlights (`v4.0.0`)
 
-- **Dynamic Compute Modes (`Hybrid` / `GPU Only` / `CPU Only`):** Live switching anytime in the browser header or via `--mode hybrid|gpu|cpu` (`--cpu-only` alias), dynamic VRAM budgeting with 1,200 MB OS reserve, size-agnostic MoE expert CPU offloading (including 16 GB+ GPUs), `shared_kv_layers` split protection, and a small full-GPU N-gram fast path (`<= 4.2 GB`).
-- **Speed / Quality Presets (`Fast` / `Balanced` / `Max Quality`):** Switchable mid-chat next to the input box without reloading the model — controls native Jinja2 `enable_thinking`, drafting confidence, and `max_tokens`.
-- **Universal Jinja2 Chat Templates (`llama-common`):** Exact embedded template formatting for **every** GGUF model (Gemma 4, Gemma 3/3n, Qwen3 / 3.5 / 3.6 / 3.8 / Coder, GLM-4.7, gpt-oss, LFM2.5, SmolLM3, DeepSeek-R1, Mistral / Devstral / Magistral, Inkling, Llama 3.x, Phi-4, and custom local files), duplicate-BOS/EOS safety, dynamic `additional_stops`, and model-agnostic collapsible reasoning blocks.
-- **Persistent Saved Chats Sidebar:** Collapsible `Saved Chats` panel stored on disk (`chats.json`) and in `localStorage`. Each chat shows green/blue badges for which AI started it and any other AIs used later — reopen and continue any chat seamlessly with the same or a different model.
-- **2-Stage Speculative Drafting & KV Efficiency:** Persistent 16-token prompt-lookup N-gram + confidence-tuned neural draft (`--draft-mode auto|ngram|neural|off`), Flash Attention, `Q8_0`/`Q4_0` KV-cache (`--kv-q4`), endless KV context shifting, P-core pinning, and Linux NUMA node reporting.
-- **47 1-Click Model Presets + OpenAI-Style API:** Resumable downloads, automatic `models/*.gguf` detection, 1-click deletion, offline Markdown rendering with Copy buttons, Stop cancellation, SSE streaming (`pcore_stats`), and CORS.
-- **Cross-Platform + Docker:** Windows Vulkan GPU, Windows/Linux CPU (`AVX2/FMA/F16C`, optional `AVX-512`), optional CUDA, macOS Apple Silicon (`Metal` + `ARM NEON`), Vulkan comparison benchmarks (`-Vulkan`), and a lean multi-stage `Dockerfile`.
+- **Prebuilt Windows CUDA + Vulkan + CPU Releases:** Now ships `pcore-infer-windows-x64-cuda.zip` (CUDA 12.4 runtime DLLs bundled, recommended for NVIDIA RTX GPUs) alongside Vulkan GPU/iGPU and CPU-only builds.
+- **Vision & File Attachments (`mtmd`):** Attach, paste (`Ctrl+V`), or drag-and-drop images (`jpg`, `png`, `gif`, `bmp`, `webp` auto-converted) and text/code files (`<= 64 KB`). One-click **`+ Vision`** downloads verified Unsloth `mmproj-F16.gguf` projectors for Gemma 4 (`E2B`, `E4B`, `26B-A4B`, `31B`) and Qwen3.5 (`4B`, `9B`, `27B`), or pass `--mmproj <path>` on the CLI.
+- **Partial MoE GPU Expert Offload & Smart `mlock`:** `HYBRID_AUTO` fills remaining VRAM with GPU-resident MoE expert layers (`blk.0..N.ffn_*_exps.weight`) after placing active attention/router/shared tensors and KV-cache, and guards `mlock` on non-Apple systems so full-GPU or huge models never trigger memory pressure.
+- **Lossless Speculative Rejection Sampling (`temperature > 0`):** Exact deterministic-draft rejection sampling keeps target top-p output distributions identical while accelerating creative sampling too.
+- **Dynamic Compute Modes (`Hybrid` / `GPU Only` / `CPU Only`) & Speed/Quality Presets:** Live switching anytime in the browser header or via `--mode hybrid|gpu|cpu` (`--cpu-only` alias) and mid-chat `Fast` / `Balanced` / `Max Quality` presets.
+- **Upgraded Modular Web UI (`web/` embedded via CMake):** Live GPU/VRAM offload pill in the header, custom Hugging Face GGUF URL / `owner/repo/file.gguf` downloads (safe argv spawning, no shell), cancellable downloads preserving `.part` files for Resume, Context Size selector with live reload, message **Edit & Resend** / **Copy** / **Regenerate**, sidebar **Search** / **Rename** / **Export `.md`**, offline **GFM tables** & **Unicode math**, and TTFT telemetry.
+- **Universal Jinja2 Chat Templates & Persistent Saved Chats:** Exact embedded template formatting for every GGUF model, per-chat `lastModel` tracking with 1-click Switch/Download bar, and `chats.json` + `localStorage` persistence.
 - **Standalone `pcore-core` Engine:** Zero-dependency C++20 engine with `AVX2`/`AVX-512`/`NEON` kernels for `Q4_0` & `Q8_0`, hardware FP16 (`F16C`/`__fp16`), `RopeCache`, tiled prompt prefill, and spin-wait `ThreadPool`.
 
 ## Download Prebuilt Binaries
 
 Go to [GitHub Releases](https://github.com/Burimuri/pcore-infer/releases) and download the **archive for your operating system** (not "Source code"). Each archive includes `pcore-infer`, `pcore-core`, this README, and third-party license notices — no model weights are included. SHA-256 checksums are attached to each release (`SHA256SUMS.txt`).
 
-- **Windows x64 (Vulkan GPU/iGPU — recommended):** `pcore-infer-windows-x64-vulkan.zip` — supports live `Hybrid`, `GPU Only`, and `CPU Only` modes on NVIDIA, AMD, and Intel GPUs without installing CUDA.
+- **Windows x64 (NVIDIA CUDA — recommended for RTX GPUs):** `pcore-infer-windows-x64-cuda.zip` — CUDA 12.4 (`sm_75`/`sm_80`/`sm_86`/`sm_89`) with `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` bundled. Requires an NVIDIA driver compatible with CUDA 12.4.
+- **Windows x64 (Vulkan GPU/iGPU — AMD / Intel / NVIDIA):** `pcore-infer-windows-x64-vulkan.zip` — supports live `Hybrid`, `GPU Only`, and `CPU Only` modes without installing CUDA.
 - **Windows x64 (CPU-only):** `pcore-infer-windows-x64.zip` (`AVX2/FMA/F16C`).
 - **Linux x64 (CPU-only):** `pcore-infer-linux-x64.tar.gz` (`AVX2/FMA/F16C`).
 
@@ -58,6 +59,7 @@ The server listens on `127.0.0.1:8080`. Open `http://localhost:8080` in your bro
 | `PCORE_ENABLE_VULKAN` | `ON` *(Linux/Windows)*, `OFF` *(macOS)* | Enable Vulkan dGPU/iGPU backend |
 | `PCORE_ENABLE_METAL` | `ON` *(macOS)*, `OFF` *(other)* | Enable Apple Metal GPU backend with embedded shaders |
 | `PCORE_ENABLE_CUDA` | `OFF` | Enable NVIDIA CUDA backend |
+| `PCORE_ENABLE_MTMD` | `ON` | Enable multimodal Vision support via `llama.cpp` `mtmd` (images only, no ffmpeg video dependency) |
 | `PCORE_ENABLE_AVX512` | `OFF` | Enable `GGML_AVX512` and AVX-512 kernels in `pcore-core` (x86_64) |
 | `GGML_NATIVE` | `ON` | Tune `llama.cpp` for the build machine CPU |
 
@@ -79,23 +81,23 @@ cmake --build build --target pcore-infer pcore-core -j
 
 | Option | Description |
 | --- | --- |
-| `-m`, `-md` | Main model and optional neural draft model with a matching tokenizer |
+| `-m`, `-md`, `--mmproj` | Main model, optional neural draft model (matching tokenizer), and optional Vision projector (`mmproj-F16.gguf`) |
 | `-p`, `-n` | CLI prompt and maximum number of new tokens to generate |
 | `-c`, `--host`, `--port` | Context size, bind address (default `127.0.0.1`), and local HTTP server port |
 | `--mode` | Compute mode: `hybrid` (default, dynamic VRAM split + P-Cores), `gpu`, or `cpu` |
 | `--cpu-only` | Backward-compatible alias for `--mode cpu` |
 | `--quality` | Speed/quality preset: `fast`, `balanced` (default), or `max` |
-| `--kv-q4` | Use `Q4_0` KV-cache instead of `Q8_0` (halves KV RAM for long contexts) |
+| `--kv-q4` | Use `Q4_0` KV-cache instead of `Q8_0` (halves KV RAM/VRAM for long contexts) |
 | `--no-draft` | Disable all draft proposals (equivalent to `--draft-mode off`) |
 | `--draft-mode` | Drafting mode: `auto` (default, pauses neural draft if slower), `ngram`, `neural`, or `off` |
-| `--temp`, `--top-p` | Sampling temperature (default `0.0` = lossless greedy + drafting) and nucleus Top-P (default `0.90`) |
+| `--temp`, `--top-p` | Sampling temperature (default `0.0` = greedy drafting; `> 0` uses lossless rejection sampling) and nucleus Top-P (default `0.90`) |
 | `--conf` | Minimum confidence threshold for neural draft proposals (default: `0.60`) |
 
 #### Compute Modes
 
 - **`hybrid` (default):** Dynamically queries free VRAM via ggml's backend device API (`VK_EXT_memory_budget` on Vulkan, `cudaMemGetInfo` on CUDA) and reserves **1,200 MB** for the OS/driver to avoid spilling into slow shared GPU memory.
   - **Small/medium models (`<= ~4B` Q4 that fit in free VRAM):** Full GPU offload (`ngl = 999`) with lightweight N-gram drafting (skips loading an extra draft model unless `--draft-mode neural` is set explicitly).
-  - **MoE models larger than free VRAM (any GPU size):** Keeps Attention, Router, Shared Experts, KV-cache, and `output.weight` on the GPU and offloads only the large expert tensors (`blk\..*\.ffn_.*_exps\.weight`) to pinned P-Cores.
+  - **MoE models larger than free VRAM (any GPU size):** Keeps Attention, Router, Shared Experts, KV-cache, and `output.weight` on the GPU, packs as many MoE expert layers (`blk.0..N.ffn_*_exps.weight`) onto the GPU as remaining VRAM allows, and offloads only the remaining experts to pinned P-Cores.
   - **Large dense models:** Places maximum layers + KV-cache on the GPU (without tearing `shared_kv_layers` groups such as Gemma 4) with the remainder on pinned P-Cores + 2-stage speculative drafting.
 - **`gpu`:** Full offload of main and draft models (`ngl = 999`) with CPU MoE overrides disabled, keeping Flash Attention, `Q8_0`/`Q4_0` KV-cache, and 2-stage speculative drafting active. Prints a clear warning instead of silently failing if free VRAM is smaller than the estimated requirement.
 - **`cpu`:** `ngl_main = 0`, `ngl_draft = 0` on pinned P-Cores with 2-stage drafting.
@@ -110,9 +112,9 @@ Switchable mid-chat next to the input box (without reloading the model) and pers
 - **`balanced` (default):** Normal reasoning and adaptive auto-drafting.
 - **`max` (`Max Quality`):** Full reasoning enabled with conservative drafting (`conf = 0.75`) and a generous `max_tokens` floor (`>= 2048`).
 
-The browser UI includes a collapsible **Saved Chats** sidebar (persisted in `chats.json` and `localStorage`, showing which AI started each chat and letting you continue any chat with the same or a different model), a header **Compute Mode** segmented switch (`Hybrid (GPU + CPU)` | `GPU Only` | `CPU Only`, freely switchable anytime on GPU-capable builds and disabling GPU modes with a tooltip on CPU-only builds), a dynamic hardware status badge, the **Fast | Balanced | Max Quality** switch next to the input box, a **Settings** drawer (System Prompt, Drafting Mode, KV-Cache Quant, Max Tokens, Temperature, Top-P), offline **Markdown rendering** with code-block Copy buttons, collapsible model-agnostic reasoning blocks (detected dynamically from each model's Jinja2 template), a **Stop** button for mid-generation cancellation, live `tok/s` & draft-hit stats, automatic detection of custom `models/*.gguf` files, and 1-click model deletion.
+The browser UI includes a collapsible **Saved Chats** sidebar (search, rename, `.md` export, persisted in `chats.json` and `localStorage`, per-chat `lastModel` tracking), a header **Live GPU/VRAM pill** and **Change Model** quick switcher, a **Vision** badge / 1-click **`+ Vision`** activator, a **Compute Mode** switch (`Hybrid (GPU + CPU)` | `GPU Only` | `CPU Only`), the **Fast | Balanced | Max Quality** switch next to the input box, image & text/code attachments (button, `Ctrl+V`, drag-and-drop), message **Edit & Resend** / **Copy** / **Regenerate**, a **Custom Hugging Face GGUF URL** bar with cancellable resumable downloads, a **Settings** drawer (System Prompt, Drafting Mode, Context Size + live reload, KV-Cache Quant, Max Tokens, Temperature, Top-P, Auto-switch), offline **Markdown + GFM tables + Unicode math**, collapsible model-agnostic reasoning blocks, **Stop** cancellation, live `tok/s` + `TTFT` stats, automatic `models/*.gguf` detection, and 1-click deletion.
 
-`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` supports both SSE streaming (`stream: true`, default, with `pcore_stats`) and non-streaming JSON responses (`stream: false`), plus optional `max_tokens`, `temperature`, `top_p`, `draft_mode`, `quality` (`fast|balanced|max`), `compute_mode` (`hybrid|gpu|cpu`), and CORS preflight (`OPTIONS`). Example while the server is running (Bash):
+`GET /v1/models` exposes the local model as `local`. `POST /v1/chat/completions` supports OpenAI multimodal `content` arrays (`text` + base64 `image_url`), SSE streaming (`stream: true`, default, with `pcore_stats` including `ttft_ms`) and non-streaming JSON responses (`stream: false`), plus optional `max_tokens`, `temperature`, `top_p`, `draft_mode`, `quality` (`fast|balanced|max`), `compute_mode` (`hybrid|gpu|cpu`), and CORS preflight (`OPTIONS`). Example while the server is running (Bash):
 
 ```bash
 curl -N http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
@@ -125,14 +127,15 @@ Full OpenAI API compatibility is not claimed. The web presets download models fr
 
 | Component | Responsibility |
 | --- | --- |
-| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp + `llama-common` Jinja2 chat templates (`enable_thinking`, dynamic thinking/stop tags), dynamic offload execution, `QualityPreset`, padded-vocab draft compatibility, Smart Auto-Drafting, Top-P sampling, cancellation, KV prefix cache, and draft verification |
-| [`src/offload_plan.hpp`](src/offload_plan.hpp) | Pure VRAM budget planner (1,200 MB reserve, small full-GPU N-gram fast path, shared-KV protection, size-agnostic MoE CPU override heuristic, GPU-only warnings) |
+| [`src/engine_core.hpp`](src/engine_core.hpp) | llama.cpp + `llama-common` Jinja2 chat templates, optional `mtmd` Vision evaluation, partial MoE expert overrides, smart `mlock`, lossless speculative rejection sampling (`temp > 0`), TTFT telemetry, KV prefix cache, and cancellation |
+| [`src/offload_plan.hpp`](src/offload_plan.hpp) | Pure VRAM budget planner (1,200 MB reserve, small full-GPU N-gram fast path, shared-KV/recurrent/MLA sizing, partial MoE GPU expert layer packing, draft-vs-main priority) |
 | [`src/zero_draft.hpp`](src/zero_draft.hpp) | Direct prompt-suffix lookup (4-/3-gram verbatim spans) with hash-map N-gram fallback |
-| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Runtime ggml GPU/VRAM probing, GGUF layout + `shared_kv_layers` inspection, Linux NUMA node count, `ComputeMode` detection, context size, and hardware summary |
-| [`src/web_server.hpp`](src/web_server.hpp) | Local browser chat UI (compute & quality switches, saved chats sidebar, Markdown, model-agnostic reasoning folding, Settings, Stop, local GGUF manager), 47 presets, and OpenAI-style API |
-| [`src/core/`](src/core/) | Standalone CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2/NEON kernels, transformer, and tiled prompt prefill |
+| [`src/hardware_auto.hpp`](src/hardware_auto.hpp) | Runtime ggml GPU/VRAM probing, GGUF layout + `shared_kv_layers` inspection, Linux NUMA node count, `ComputeMode` detection, and hardware summary |
+| [`src/web_server.hpp`](src/web_server.hpp) | Embedded asset serving, `nlohmann::json` OpenAI/multimodal API, safe argv-based cancellable downloader, custom HF URL endpoint, Vision `+ Vision` reload endpoint, and 47 model presets |
+| [`web/`](web/) + [`cmake/embed_web.cmake`](cmake/embed_web.cmake) | Modular offline frontend (`index.html`, `styles.css`, `app.js`) compiled into `web_assets.hpp` byte arrays (eliminates MSVC `C2026` literal limits) |
+| [`src/core/`](src/core/) | Standalone zero-dependency CPU engine: GGUF loader, byte-BPE tokenizer, thread pool, AVX2/AVX-512/NEON kernels, transformer, and tiled prompt prefill |
 
-CMake also supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default), CUDA (`PCORE_ENABLE_CUDA`, disabled by default), and AVX-512 (`PCORE_ENABLE_AVX512`, disabled by default for full AVX2 compatibility), which require the corresponding SDKs, drivers, or CPU instruction sets. The measurements below cover Windows x64, with a Vulkan Hybrid comparison and separate CPU-only drafting benchmarks.
+CMake supports Vulkan (`PCORE_ENABLE_VULKAN`, enabled by default on Windows/Linux), CUDA (`PCORE_ENABLE_CUDA`, disabled by default), Metal (enabled by default on macOS), Vision (`PCORE_ENABLE_MTMD`, enabled by default), and AVX-512 (`PCORE_ENABLE_AVX512`, disabled by default for full AVX2 compatibility). The measurements below cover Windows x64, with a Vulkan Hybrid comparison and separate CPU-only drafting benchmarks.
 
 ## Benchmarks and Reproduction
 

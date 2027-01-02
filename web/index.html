@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pcore-infer v4.0.0 — Local AI</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div class="hdr-left">
+    <button class="btn-sec" type="button" onclick="toggleSidebar()" title="Toggle saved chats">&#9776; Chats</button>
+    <strong>&#9889; pcore-infer v4.0.0</strong>
+    <span class="badge" id="hw">Loading...</span>
+    <span class="badge-gpu" id="vram-pill" style="display:none"></span>
+    <div class="mdl-wrap" id="mdl-wrap">
+      <button type="button" class="mdl-btn" id="active-model-btn" onclick="toggleModelMenu(event)" title="Change active model or download new models">
+        <span class="mdl-dot"></span>
+        <span id="active-model">No model loaded</span>
+        <span>&#9662;</span>
+      </button>
+      <div id="model-menu"></div>
+    </div>
+    <button type="button" class="badge-vis" id="vision-badge" style="display:none" onclick="onVisionBadgeClick()"></button>
+    <span class="badge-info" id="draft-badge" style="display:none"></span>
+  </div>
+  <div class="hdr-right">
+    <div class="seg" id="mode-seg" title="Compute mode">
+      <button type="button" data-v="hybrid" onclick="setMode('hybrid')">Hybrid (GPU + CPU)</button>
+      <button type="button" data-v="gpu" onclick="setMode('gpu')">GPU Only</button>
+      <button type="button" data-v="cpu" onclick="setMode('cpu')">CPU Only</button>
+    </div>
+    <button class="btn-sec" type="button" onclick="newChat()">+ New Chat</button>
+    <button class="btn-sec" type="button" onclick="toggleSettings()">Settings</button>
+    <button class="btn-sec" type="button" onclick="toggleSetup()" title="Download, manage, or switch models">Models</button>
+  </div>
+</header>
+<div id="app">
+<aside id="sidebar">
+  <div class="sb-hdr">
+    <strong>Saved Chats</strong>
+    <button class="btn-sec sb-new" type="button" onclick="newChat()">+ New</button>
+  </div>
+  <div class="sb-search-wrap">
+    <input id="chat-search" class="sb-search" type="search" placeholder="Search chats..." oninput="renderChatList()">
+  </div>
+  <div id="chat-list"><div class="sb-empty">No saved chats yet.</div></div>
+</aside>
+<main id="main-pane">
+  <div id="drop-overlay">Drop images or text/code files to attach</div>
+  <div id="settings" class="panel">
+    <div class="setup-hdr">
+      <h3>Generation &amp; Context Settings</h3>
+      <button class="btn-sec" type="button" onclick="toggleSettings()">Close</button>
+    </div>
+    <div class="s-grid">
+      <label class="s-field full">System Prompt
+        <textarea id="s-sys" placeholder="Optional system instructions..." onchange="saveSettings()"></textarea>
+      </label>
+      <label class="s-field">Drafting Mode
+        <select id="s-draft" onchange="saveSettings()">
+          <option value="auto">Auto (Smart)</option>
+          <option value="ngram">N-Gram Only</option>
+          <option value="neural">N-Gram + Neural</option>
+          <option value="off">Off</option>
+        </select>
+        <span class="s-hint">Auto pauses slow neural or low-hit N-gram drafts.</span>
+      </label>
+      <label class="s-field">Context Size
+        <select id="s-ctx" onchange="saveSettings()">
+          <option value="0">Auto (Recommended)</option>
+          <option value="2048">2048 tokens</option>
+          <option value="4096">4096 tokens</option>
+          <option value="8192">8192 tokens</option>
+          <option value="16384">16384 tokens</option>
+          <option value="32768">32768 tokens</option>
+        </select>
+        <span class="s-hint" id="s-ctx-cur">Active: &mdash;</span>
+      </label>
+      <label class="s-field">KV-Cache Quant
+        <select id="s-kv" onchange="saveSettings()">
+          <option value="q8">Q8_0 (Default)</option>
+          <option value="q4">Q4_0 (Half VRAM/RAM)</option>
+        </select>
+        <span class="s-hint">Higher density frees VRAM for more GPU layers.</span>
+      </label>
+      <label class="s-field">Max Tokens
+        <input id="s-max" type="number" min="128" max="4096" step="64" onchange="saveSettings()">
+        <span class="s-hint">Fast caps at 512; Max Quality uses &ge; 2048.</span>
+      </label>
+      <label class="s-field"><span>Temperature (<span id="s-temp-v">0.0</span>)</span>
+        <input id="s-temp" type="range" min="0" max="1.2" step="0.1" oninput="updateRangeLabels()" onchange="saveSettings()">
+        <span class="s-hint">0.0 = greedy drafting; &gt;0 = lossless rejection sampling.</span>
+      </label>
+      <label class="s-field"><span>Top-P (<span id="s-topp-v">0.90</span>)</span>
+        <input id="s-topp" type="range" min="0.1" max="1.0" step="0.05" oninput="updateRangeLabels()" onchange="saveSettings()">
+      </label>
+      <div class="s-field full s-row">
+        <button class="p-btn resume" id="apply-load-btn" type="button" onclick="applyLoadSettings()">Apply Context / KV &amp; Reload Model</button>
+        <span class="s-hint" id="apply-load-hint">Reloads the active model with your Context Size &amp; KV-Cache Quant.</span>
+      </div>
+      <label class="s-field full s-check">
+        <input id="s-autosw" type="checkbox" onchange="saveSettings()">
+        <span>Auto-switch to each chat&rsquo;s last-used model when opening a saved chat</span>
+      </label>
+    </div>
+  </div>
+  <div id="setup" class="panel">
+    <div class="setup-hdr">
+      <h3>Choose a Model Preset (1-Click Download &amp; Start)</h3>
+      <input class="search" id="search" placeholder="Search models..." oninput="renderPresets()">
+    </div>
+    <div class="url-bar">
+      <input class="search url-inp" id="custom-url" placeholder="Custom Hugging Face GGUF URL or owner/repo/file.gguf...">
+      <button class="p-btn resume" id="custom-url-btn" type="button" onclick="downloadCustomUrl()">Download &amp; Load</button>
+    </div>
+    <div class="filters" id="filters"></div>
+    <div id="progress-box">
+      <div class="prog-top">
+        <strong id="prog-title">Downloading...</strong>
+        <div class="prog-right">
+          <span id="prog-pct">0.0%</span>
+          <button type="button" class="cancel-dl-btn" id="cancel-dl-btn" style="display:none" onclick="cancelDownload()">Cancel</button>
+        </div>
+      </div>
+      <div class="prog-track"><div class="prog-fill" id="prog-fill"></div></div>
+      <div class="prog-meta">
+        <span id="prog-mb">0.0 MB / 0.0 MB</span>
+        <span id="prog-speed"></span>
+      </div>
+      <div class="prog-meta">
+        <span id="prog-file"></span>
+        <span id="prog-eta"></span>
+      </div>
+    </div>
+    <p id="dl-status" class="dl-status"></p>
+    <div id="presets"></div>
+  </div>
+  <div id="chat-model-bar"></div>
+  <div id="vision-warn-bar"></div>
+  <div id="chat"></div>
+  <div id="composer-wrap">
+    <div id="attach-strip"></div>
+    <form id="f">
+      <input type="file" id="file-inp" multiple accept="image/*,.txt,.md,.json,.csv,.py,.js,.ts,.tsx,.jsx,.cpp,.hpp,.c,.h,.rs,.go,.java,.html,.css,.xml,.yaml,.yml,.toml,.sh,.ps1,.sql,.log" style="display:none" onchange="onFilePick(event)">
+      <button type="button" class="attach-btn" id="attach-btn" title="Attach image or text/code file (or Ctrl+V / drag & drop)" onclick="document.getElementById('file-inp').click()">+</button>
+      <textarea id="inp" rows="1" placeholder="Type a message..." autocomplete="off"></textarea>
+      <div class="seg" id="q-seg" title="Speed / Quality">
+        <button type="button" data-v="fast" title="No reasoning, aggressive drafting, max 512 tokens" onclick="setQuality('fast')">Fast</button>
+        <button type="button" data-v="balanced" title="Normal reasoning, adaptive drafting, uses Max Tokens setting" onclick="setQuality('balanced')">Balanced</button>
+        <button type="button" data-v="max" title="Full reasoning, conservative drafting, at least 2048 tokens" onclick="setQuality('max')">Max Quality</button>
+      </div>
+      <button class="send" id="send-btn" type="submit">Send</button>
+    </form>
+  </div>
+</main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

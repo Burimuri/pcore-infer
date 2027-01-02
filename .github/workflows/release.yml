@@ -143,6 +143,97 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
+  package-windows-cuda:
+    runs-on: windows-2022
+    env:
+      ARCHIVE: pcore-infer-windows-x64-cuda.zip
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA Toolkit 12.4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaDir = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4'
+          New-Item -ItemType Directory -Force $cudaDir | Out-Null
+          choco install unzip ninja -y --no-progress
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'cuda124'
+          New-Item -ItemType Directory -Force $tmpDir | Out-Null
+          $zips = @(
+            'cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.4.127-archive.zip',
+            'cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.4.131-archive.zip',
+            'cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.4.127-archive.zip',
+            'libcublas/windows-x86_64/libcublas-windows-x86_64-12.4.5.8-archive.zip',
+            'cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.4.127-archive.zip',
+            'cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.4.127-archive.zip',
+            'visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.4.127-archive.zip',
+            'cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.4.127-archive.zip',
+            'cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.4.127-archive.zip'
+          )
+          foreach ($rel in $zips) {
+            $name = Split-Path $rel -Leaf
+            $dest = Join-Path $tmpDir $name
+            curl.exe -fL --retry 3 -sS -o $dest "https://developer.download.nvidia.com/compute/cuda/redist/$rel"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $rel" }
+            $sub = Join-Path $tmpDir ($name -replace '\.zip$','')
+            unzip -q -o $dest -d $tmpDir
+            Copy-Item -Path "$sub\*" -Destination $cudaDir -Recurse -Force
+          }
+          Add-Content $env:GITHUB_PATH "$cudaDir\bin"
+          Add-Content $env:GITHUB_ENV "CUDA_PATH=$cudaDir"
+          Add-Content $env:GITHUB_ENV "CUDA_PATH_V12_4=$cudaDir"
+      - name: Configure and build CUDA GPU release
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DPCORE_ENABLE_VULKAN=OFF -DPCORE_ENABLE_CUDA=ON ^
+            -DGGML_CUDA_NO_VMM=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real" ^
+            -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF ^
+            -DHTTPLIB_USE_OPENSSL_IF_AVAILABLE=OFF ^
+            -DHTTPLIB_USE_ZLIB_IF_AVAILABLE=OFF ^
+            -DHTTPLIB_USE_BROTLI_IF_AVAILABLE=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build --target pcore-infer pcore-core --parallel 3
+          if errorlevel 1 exit /b 1
+      - name: Stage programs, CUDA runtime DLLs and license notices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force package\licenses | Out-Null
+          Copy-Item build\pcore-infer.exe, build\pcore-core.exe package\ -Force
+          Copy-Item README.md, LICENSE package\ -Force
+          Copy-Item build\_deps\llama_cpp-src\LICENSE package\licenses\llama.cpp.txt -Force
+          Copy-Item build\_deps\httplib-src\LICENSE package\licenses\cpp-httplib.txt -Force
+          Copy-Item build\_deps\llama_cpp-src\licenses package\licenses\llama-third-party -Recurse -Force
+          foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
+            $found = Get-ChildItem "$env:CUDA_PATH" -Recurse -Filter $dll | Select-Object -First 1
+            if (-not $found) { throw "Missing CUDA runtime DLL: $dll" }
+            Copy-Item $found.FullName package\ -Force
+          }
+      - name: Check that the packaged programs start
+        shell: bash
+        run: |
+          set -eu
+          cd package
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          for name, args, expected in [('pcore-infer', ['--cpu-only', '--cli'], '-m <model.gguf>'), ('pcore-core', [], 'Usage:')]:
+              exe = Path(name + '.exe').resolve()
+              run = subprocess.run([exe, *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if run.returncode != 1 or expected.encode() not in run.stdout:
+                  raise SystemExit(f'{name}: exit {run.returncode}: {run.stdout!r}')
+          PY
+      - name: Archive Windows CUDA
+        run: Compress-Archive -Path package\* -DestinationPath $env:ARCHIVE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-cuda
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
   package-macos:
     if: ${{ inputs.include_macos == true }}
     runs-on: macos-15
@@ -193,8 +284,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [package, package-windows-vulkan, package-macos]
-    if: ${{ always() && !cancelled() && needs.package.result == 'success' && needs.package-windows-vulkan.result == 'success' && (needs.package-macos.result == 'success' || needs.package-macos.result == 'skipped') }}
+    needs: [package, package-windows-vulkan, package-windows-cuda, package-macos]
+    if: ${{ always() && !cancelled() && needs.package.result == 'success' && needs.package-windows-vulkan.result == 'success' && needs.package-windows-cuda.result == 'success' && (needs.package-macos.result == 'success' || needs.package-macos.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -215,17 +306,17 @@ jobs:
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
           if [[ -f ../RELEASE_NOTES.md ]]; then
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "pcore-infer $RELEASE_TAG – Universal Hybrid GPU Offload Across All Model Families" \
+              --title "pcore-infer $RELEASE_TAG – CUDA Release, Vision (mtmd), Partial MoE GPU & Upgraded UI" \
               --notes-file ../RELEASE_NOTES.md \
               *.zip *.tar.gz SHA256SUMS.txt
           else
             if [[ -f pcore-infer-macos-arm64.tar.gz ]]; then
-              NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows/Linux x64 (AVX2/FMA/F16C), Windows Vulkan GPU, and macOS Apple Silicon (Metal/NEON) packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices.'
+              NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 CUDA, Windows Vulkan GPU, Windows/Linux x64 CPU (AVX2/FMA/F16C), and macOS Apple Silicon (Metal/NEON) packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices.'
             else
-              NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 CPU (AVX2/FMA/F16C), Windows x64 Vulkan GPU, and Linux x64 CPU packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
+              NOTES='Local GGUF LLM chat (pcore-infer) and standalone zero-dependency CPU engine (pcore-core). Download and extract the archive for your platform; no compiler required. Includes Windows x64 CUDA, Windows x64 Vulkan GPU, Windows x64 CPU (AVX2/FMA/F16C), and Linux x64 CPU packages with SHA-256 checksums. Download GGUF models separately. Includes README and third-party license notices. Note: macOS Apple Silicon (arm64) binaries were omitted for now due to GitHub Actions hosted macOS runner capacity constraints.'
             fi
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "pcore-infer $RELEASE_TAG – Universal Hybrid GPU Offload Across All Model Families" \
+              --title "pcore-infer $RELEASE_TAG – CUDA Release, Vision (mtmd), Partial MoE GPU & Upgraded UI" \
               --notes "$NOTES" \
               *.zip *.tar.gz SHA256SUMS.txt
           fi

@@ -77,6 +77,10 @@ struct HardwareProfile {
     int recommended_ngl_main = 0;
     int recommended_ngl_draft = 0;
     int recommended_ctx = 4096;
+    int n_layer = 0;
+    int moe_gpu_expert_layers = 0;
+    uint64_t main_gpu_mb = 0;
+    uint64_t kv_main_mb = 0;
     bool use_moe_cpu_override = false;
     bool skip_neural_draft = false;
     std::string summary;
@@ -476,6 +480,10 @@ public:
         hw.warning.clear();
         hw.offload_detail.clear();
         hw.skip_neural_draft = false;
+        hw.n_layer = 0;
+        hw.moe_gpu_expert_layers = 0;
+        hw.main_gpu_mb = 0;
+        hw.kv_main_mb = 0;
 
         if (hw.compute_mode == ComputeMode::CPU_ONLY) {
             hw.recommended_ngl_main = 0;
@@ -489,6 +497,10 @@ public:
 
 #if defined(__APPLE__)
         // Unified Memory on Apple Silicon: full Metal GPU offload without CPU split.
+        const GgufLayout apple_layout = inspect_gguf(main_path);
+        hw.n_layer = apple_layout.n_layer;
+        hw.main_gpu_mb = bytes_to_mib_ceil(apple_layout.file_bytes);
+        hw.kv_main_mb = estimate_kv_mb(apple_layout, n_ctx, kv_q4);
         hw.recommended_ngl_main = 999;
         hw.recommended_ngl_draft = 999;
         hw.use_moe_cpu_override = false;
@@ -526,6 +538,10 @@ public:
             plan = plan_hybrid(hw.gpu_free_mb, hw.gpu_total_mb, main_layout, draft_ptr, n_ctx, kv_q4, allow_auto_skip_draft);
         }
 
+        hw.n_layer = main_layout.n_layer;
+        hw.moe_gpu_expert_layers = plan.moe_cpu_start_layer;
+        hw.main_gpu_mb = plan.main_gpu_mb;
+        hw.kv_main_mb = plan.kv_main_mb;
         hw.recommended_ngl_main = plan.ngl_main;
         hw.recommended_ngl_draft = plan.ngl_draft;
         hw.use_moe_cpu_override = plan.moe_cpu_override;

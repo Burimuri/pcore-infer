@@ -9,6 +9,7 @@
 int main(int argc, char** argv) {
     std::string model_path;
     std::string draft_path;
+    std::string mmproj_path;
     std::string prompt;
     std::string host = "127.0.0.1";
     int port = 8080;
@@ -28,6 +29,7 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "-m" && i + 1 < argc) model_path = argv[++i];
         else if (arg == "-md" && i + 1 < argc) draft_path = argv[++i];
+        else if (arg == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
         else if (arg == "-p" && i + 1 < argc) { prompt = argv[++i]; cli_mode = true; }
         else if (arg == "-n" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
         else if (arg == "-c" && i + 1 < argc) ctx_override = std::stoi(argv[++i]);
@@ -66,7 +68,7 @@ int main(int argc, char** argv) {
     auto hw = pcore::HardwareAuto::detect(compute_mode);
     bool pinned = CpuTopology::pin_process_to_p_cores();
 
-    std::cout << "=== pcore-infer v3.8.2 ===\n";
+    std::cout << "=== pcore-infer v4.0.0 ===\n";
     std::cout << "Hardware : " << hw.p_cores << " P-Cores (Pinning: " << (pinned ? "ACTIVE" : "Auto")
               << ") | RAM: " << (hw.total_ram_mb / 1024) << " GB";
     if (hw.numa_nodes > 1) {
@@ -90,13 +92,16 @@ int main(int argc, char** argv) {
 
     if (!model_path.empty()) {
         const bool allow_auto_skip = (draft_mode != pcore::DraftMode::Neural);
-        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4, allow_auto_skip)) {
+        if (!engine.load(model_path, draft_path, hw, ctx_override, use_draft, kv_q4, allow_auto_skip, mmproj_path)) {
             std::cerr << "Error: Failed to load model.\n";
             return 1;
         }
         const auto loaded_hw = engine.hardware();
         if (!loaded_hw.offload_detail.empty()) {
             std::cout << "Offload  : " << loaded_hw.offload_detail << "\n";
+        }
+        if (engine.has_vision()) {
+            std::cout << "Vision   : ACTIVE (" << engine.mmproj_name() << ")\n";
         }
     }
 

@@ -1,25 +1,35 @@
-# pcore-infer v3.8.2 — Universal Hybrid GPU Offload Across All Model Families
+# pcore-infer v4.0.0 — CUDA Release, Vision (`mtmd`), Partial MoE GPU Offload & Upgraded UI
 
-`pcore-infer v3.8.2` audits and fixes `HYBRID_AUTO` GPU offloading across every model architecture in the preset catalog so available VRAM is used accurately without starving the main model.
+`pcore-infer v4.0.0` is a major release adding a prebuilt Windows CUDA package, multimodal Vision & file attachments, partial MoE GPU expert offloading, lossless speculative rejection sampling for `temperature > 0`, safe cancellable downloads, and a modular, upgraded web UI.
 
 ## What's Changed
 
-### All-Family KV-Cache Sizing (`src/offload_plan.hpp`, `src/hardware_auto.hpp`)
-- **Hybrid / recurrent attention (`Qwen3.5`, `Qwen3.5 MoE`, `Qwen3-Coder-Next`):** Reads `<arch>.attention.recurrent_layers` and `<arch>.full_attention_interval` (default `4` for `qwen35`/`qwen35moe`/`qwen3next`), excluding recurrent Gated DeltaNet layers from KV-cache sizing (fixes ~4× KV overestimation on Qwen3.5 9B/27B/35B-A3B).
-- **MLA latent attention (`GLM-4.7 Flash` / DeepSeek MLA):** Reads `<arch>.attention.kv_lora_rank` and `rope.dimension_count`, sizing one compressed latent vector per token per layer instead of full `n_head_kv * (hd_k + hd_v)`.
-- **Architecture SWA & shared-KV defaults (`Gemma 3`, `Gemma 3n`, `gpt-oss-20b`):** Matches `llama.cpp` defaults when GGUF omits the explicit pattern array (`gemma3 = 6`, `gemma3n = 5` + `n_layer_kv_from_start = 20`, `openai-moe = 2`).
-- **Fallback MoE detection:** Sets `is_moe = true` whenever any `blk.*.ffn_*_exps.weight` tensor is present (including Gemma 4 fused `ffn_gate_up_exps.weight`), even if `expert_count` is omitted.
+### Windows CUDA Release (`package-windows-cuda`)
+- Added an official **`pcore-infer-windows-x64-cuda.zip`** build (CUDA 12.4, `sm_75`/`sm_80`/`sm_86`/`sm_89`, `GGML_CUDA_NO_VMM=ON`) with `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` bundled alongside `pcore-infer.exe` and `pcore-core.exe`.
 
-### Smarter Main-vs-Draft VRAM Priority (`src/offload_plan.hpp`)
-- **Never kick a fitting main model off the GPU:** If a main model (e.g., `Qwen3.5 9B`, `Qwen3 8B`, `Gemma 3 12B`) fits completely in free VRAM on its own, `HYBRID_AUTO` keeps **100% of its layers on GPU** and only loads the draft model on GPU if both fit together.
-- **Protect active MoE layers:** For large MoE models whose non-expert active tensors fit completely in VRAM, `HYBRID_AUTO` keeps all active layers on GPU before deciding whether the draft model fits alongside them.
+### Vision & File Attachments (`mtmd`)
+- Integrated `llama.cpp`'s `mtmd` library (`PCORE_ENABLE_MTMD=ON`, `MTMD_VIDEO=OFF`, linked only to `pcore-infer`; standalone `pcore-core` and `pcore-core-test` remain zero-dependency).
+- Added verified 1-click Unsloth `mmproj-F16.gguf` Vision projector presets for **Gemma 4** (`E2B`, `E4B`, `26B-A4B`, `31B`) and **Qwen3.5** (`4B`, `9B`, `27B`), plus `--mmproj <path>` on the CLI and a header **`Vision ON` / `+ Vision`** control.
+- Attach images (`jpg`, `png`, `gif`, `bmp`, `webp` auto-converted via `<canvas>`) and text/code files (`<= 64 KB`) via the **`+`** button, **`Ctrl+V`** paste, or **Drag & Drop**.
+- Added OpenAI-style multimodal `content` array parsing (`text` + base64 `image_url`) to `POST /v1/chat/completions` (max 4 images/msg, 16 MB/image) powered by `nlohmann::json`.
+
+### Performance & Engine Upgrades
+- **Partial MoE GPU Expert Offloading (`src/offload_plan.hpp`, `src/engine_core.hpp`):** After active attention, router, shared-expert, `output.weight`, and KV-cache tensors are placed on the GPU, remaining VRAM budget is filled with contiguous MoE expert layers (`blk.0..N.ffn_*_exps.weight`) before spilling remaining layers to pinned P-Cores.
+- **Lossless Speculative Rejection Sampling (`temperature > 0`):** Drafted tokens are now accepted with probability `p(g)` and resampled from the normalized residual distribution on rejection, preserving the exact target top-p distribution while keeping drafting active during non-greedy generation.
+- **Smart `mlock` (non-Apple):** Restricts `LLAMA_LOAD_MODE_MMAP_MLOCK` to partial/CPU loads with generous free RAM (`<= half available RAM` and `<= 12 GB`) to prevent memory pressure.
+- **TTFT Telemetry:** Added `ttft_ms` to `GenerationStats`, `pcore_stats` (streaming and non-streaming), and message stats in the UI.
+
+### Upgraded Modular Web UI & Safe Downloader
+- Extracted the frontend into [`web/index.html`](web/index.html), [`web/styles.css`](web/styles.css), and [`web/app.js`](web/app.js), embedded as byte-array literals via [`cmake/embed_web.cmake`](cmake/embed_web.cmake) (permanently eliminates MSVC `C2026` literal size limits).
+- Added a **live GPU/VRAM header pill** (layer count, MoE GPU expert count, estimated VRAM usage).
+- Added **Edit & Resend**, **Copy**, and **Regenerate** actions per message, plus sidebar **Search**, **Rename**, and **Export `.md`**.
+- Upgraded offline **Markdown** rendering (`h1`–`h6`, ordered/unordered lists, `hr`, blockquotes, GFM tables, safe links, code copy) and **offline Unicode math** (`$$`, `\[`, `$`, `\(`, skipping currency like `$100` and `$100–$200`).
+- Added a **Context Size** selector (`Auto`/`2048`–`32768`) with live **Apply & Reload Model**.
+- Replaced shell-based `curl` calls with direct argv-based process spawning (`CreateProcessA` on Windows, `fork`/`execvp` on POSIX), adding **Cancel Download** (retains `.part` for Resume) and **Custom Hugging Face GGUF URL** / `owner/repo/file.gguf` downloads.
 
 ### Release Packages
-- **`pcore-infer-windows-x64-vulkan.zip`**: Prebuilt Windows x64 **Vulkan GPU/iGPU** build (supports dynamic Hybrid, GPU-Only, and CPU-Only modes).
+- **`pcore-infer-windows-x64-cuda.zip`**: Prebuilt Windows x64 **NVIDIA CUDA 12.4** build with runtime DLLs bundled (recommended for RTX GPUs).
+- **`pcore-infer-windows-x64-vulkan.zip`**: Prebuilt Windows x64 **Vulkan GPU/iGPU** build (NVIDIA, AMD, Intel).
 - **`pcore-infer-windows-x64.zip`**: Prebuilt Windows x64 CPU-only build (`AVX2/FMA/F16C`).
 - **`pcore-infer-linux-x64.tar.gz`**: Prebuilt Linux x64 CPU-only build (`AVX2/FMA/F16C`).
 - **`SHA256SUMS.txt`**: SHA-256 checksums for all archives.
-
-
-
-
